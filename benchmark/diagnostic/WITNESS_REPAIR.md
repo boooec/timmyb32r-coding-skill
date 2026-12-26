@@ -9,7 +9,7 @@ Each repaired candidate is tested using both the independent witness and the ori
 Example command from the repo root, after preparing the pinned source checkouts and Docker image as described in the diagnostic README:
 
 ```sh
-python3 -B benchmark/diagnostic/witness_repair.py \
+python3 -B benchmark/diagnostic/witness_repair.py --quality-gate off \
   --run /private/first-attempt-host \
   --run /private/regression-host \
   --skill-root /path/to/frozen-skill-checkout \

@@ -97,7 +97,7 @@ python3 -B pilot_manifest.py verify "$run_dir/pilot-manifest.json"  # перед
 run_profile() {  # arm: vanilla | baseline | current
   task_args=()
   for t in "${tasks[@]}"; do task_args+=(--task "$t"); done
-  python3 -B diagnostic.py all --arm "$1" --skill-root "$2" --group "$3" \
+  python3 -B diagnostic.py --quality-gate off all --arm "$1" --skill-root "$2" --group "$3" \
     "${task_args[@]}" --output "$4" --jobs 6 --container-jobs 1
 }
 ```

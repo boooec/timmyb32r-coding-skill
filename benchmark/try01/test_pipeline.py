@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import tempfile
 import unittest
 from pathlib import Path
@@ -65,7 +66,7 @@ class PipelineTests(unittest.TestCase):
             run = Path(folder).resolve()
 
             def stage(name):
-                with patch("sys.argv", ["run.py", str(run), name]):
+                with patch("sys.argv", ["run.py", "--quality-gate", "off", str(run), name]):
                     experiment.main()
 
             stage("pilot")
@@ -94,7 +95,7 @@ class PipelineTests(unittest.TestCase):
             ):
 
                 def stage(name, tasks):
-                    with patch("sys.argv", ["run.py", folder, name, "--tasks", tasks]):
+                    with patch("sys.argv", ["run.py", "--quality-gate", "off", folder, name, "--tasks", tasks]):
                         experiment.main()
 
                 stage("pilot", "ABC")
@@ -110,6 +111,18 @@ class PipelineTests(unittest.TestCase):
                         stage(name, other)
                 launch.assert_not_called()
                 score.assert_not_called()
+
+    def test_standalone_preflight_requires_explicit_mode_before_model(self):
+        path = str(Path(__file__).with_name("preflight.py"))
+        with patch.object(model, "isolated_call", return_value={"answer": {"names": "NONE"}, "usage": {}}) as call:
+            for args in ([], ["--quality-gate", "strict"]):
+                with self.subTest(args=args), patch("sys.argv", [path, *args]), \
+                        self.assertRaisesRegex(SystemExit, "Quality Gate"):
+                    runpy.run_path(path, run_name="__main__")
+                call.assert_not_called()
+            with patch("sys.argv", [path, "--quality-gate", "off"]):
+                runpy.run_path(path, run_name="__main__")
+            call.assert_called_once()
 
     def test_no_model_calls_after_budget_ceiling(self):
         with (
@@ -153,7 +166,7 @@ class PipelineTests(unittest.TestCase):
                     patch.object(model, "client_endpoint", return_value=None):
                 experiment.pin_client(run)
                 self.assertEqual(json.loads((run / "client.json").read_text()),
-                                 {"client": "codex", "model": model.MODEL, "effort": model.EFFORT})
+                                 {"quality_gate": "off", "client": "codex", "model": model.MODEL, "effort": model.EFFORT})
                 with patch.object(model, "MODEL", "other-model"):
                     with self.assertRaisesRegex(RuntimeError, "client, endpoint, model or effort changed"):
                         experiment.pin_client(run)
@@ -199,7 +212,7 @@ class PipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, \
                 patch.dict("os.environ", {"TRY01_MAX_USED": "85"}), \
                 patch.object(model, "quota_managed", return_value=True), \
-                patch("sys.argv", ["run.py", folder, "prepare"]), \
+                patch("sys.argv", ["run.py", "--quality-gate", "off", folder, "prepare"]), \
                 patch.object(experiment.sources, "prepare"), \
                 patch.object(experiment.scb, "prepare"), \
                 patch.object(fx, "prepare"):

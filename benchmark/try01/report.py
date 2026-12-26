@@ -144,8 +144,8 @@ def build(run, items):
     report = run / "report"
     report.mkdir(exist_ok=True)
     for name, data in {
-        "results": assemble(evidence, stamp),
-        "evidence": {"sensitivity": sensitivity(evidence), "runs": evidence},
+        "results": {"quality_gate": "off", **assemble(evidence, stamp)},
+        "evidence": {"quality_gate": "off", "sensitivity": sensitivity(evidence), "runs": evidence},
     }.items():
         (report / f"{name}.json").write_text(
             json.dumps(data, ensure_ascii=False, indent=2) + "\n"

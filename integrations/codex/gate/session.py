@@ -59,6 +59,7 @@ class Operation:
     run: str
     phase: str = "PENDING"
     process: str = ""
+    inspection: str = ""
 
     def report(self, running, process, exited):
         if self.phase == "FINISHED":
@@ -205,14 +206,20 @@ class ReviewSession:
         self.milestones = saved["milestones"]
         self.recoveries = saved["recoveries"]
 
-    def reset(self):
-        """Workers can resume in a new request. Keep their turns, never carry over votes."""
+    def reset(self, cwd=None, *, gate=None):
+        """Keep unfinished work in this project, never transfer votes to a new prompt."""
+        if cwd is None:
+            cwd = self.prompt_cwd
+        carry = not (gate or self.gate or self.final) and cwd == self.prompt_cwd
+        if carry:
+            self.retire()
         retired = set(self.retired_agents) | self.seen.keys() | set(self.unassigned)
         pending = []
         for entry in self.assignments:
             retired.update(entry.candidates)
             if entry.running or any(entry.knows(agent) for agent in self.pending if agent):
                 entry.scope = "previous_request"
+                entry.counts_toward_task &= carry
                 pending.append(entry)
             else:
                 retired.update(entry.identities)
@@ -225,14 +232,23 @@ class ReviewSession:
             agent: stops for agent, stops in self.pending.items()
             if agent and (agent in self.workers.agents or any(a.knows(agent) for a in pending))
         }
-        self.__init__(requests=self.requests, deliveries=self.deliveries, close_requests=self.close_requests,
-                      retired_agents=sorted(retired), assignments=pending, retry_offers=offers,
-                      operations=operations, issued=issued, workers=self.workers, pending=confirmations)
+        self.__init__(requests=self.requests, prompt_cwd=cwd, gate=gate, deliveries=self.deliveries,
+                      close_requests=self.close_requests, retired_agents=sorted(retired),
+                      assignments=pending, retry_offers=offers, operations=operations, issued=issued,
+                      workers=self.workers, pending=confirmations,
+                      rejected_pairs=self.rejected_pairs if carry else [],
+                      stalled_rounds=self.stalled_rounds if carry else 0,
+                      fix=self.fix if carry else FixEvidence())
+
+    @property
+    def inherited_budget(self):
+        return (not self.gate and all(a.scope == "previous_request" for a in self.assignments)
+                and (self.rejected_rounds > 0 or any(a.counts_toward_task for a in self.assignments)))
 
     def refusal(self, now):
         if self.closed:
             return self.closed
-        if self.skip and self.rejected_rounds:
+        if self.gate and self.skip and self.rejected_rounds:
             return f"{UNVERIFIED} Ревью завершилось с замечаниями."
         return self.expire(now)
 
@@ -273,9 +289,9 @@ class ReviewSession:
     def used(self, call):
         return call and (call in self.operations or call in self.issued or any(a.call == call for a in self.assignments))
 
-    def start_operation(self, call, owner):
+    def start_operation(self, call, owner, *, inspection=""):
         if call:
-            self.operations[call] = Operation(owner, self.gate.run if self.gate else "")
+            self.operations[call] = Operation(owner, self.gate.run if self.gate else "", inspection=inspection)
 
     def command_result(self, call, owner, *, running, process, polled, exited):
         """Only the calling turn may hand off a command to a live process."""
@@ -339,7 +355,7 @@ class ReviewSession:
         self.outcome.clear()
         self.parent_confirmed = False
         for entry in closing:
-            if entry.objected:
+            if entry.objected and entry.scope != "previous_request":
                 self._reject(entry)
             entry.retire()
 
@@ -393,10 +409,11 @@ class ReviewSession:
     @property
     def retry_limit(self):
         if self.stalled_rounds > MAX_IDLE_REMINDERS:
-            return "Повторные замечания без исправления. Заверши с DISPUTED."
+            return ("Повторные замечания без исправления. Заверши с DISPUTED. "
+                    "Назови риск и сохрани проверенный результат.")
         return ""
 
-    def can_launch(self, role):
+    def can_launch(self, role, *, fresh=False):
         if self.disputed:
             return DISPUTE_MESSAGE
         if missing := self.workers.missing:
@@ -405,7 +422,7 @@ class ReviewSession:
             return "Дождись подтверждения SubagentStop исполнителя от клиента."
         if self.writing:
             return "Дождись завершения ранее разрешённой команды (PostToolUse)."
-        if self.retry_limit:
+        if self.retry_limit and not fresh:
             return self.retry_limit
         if any(a.role == role and a.running for a in self.assignments):
             return "Эта роль уже участвует в раунде. Дождись завершения или подтверди отмену."
@@ -416,14 +433,20 @@ class ReviewSession:
             return "Повтор уже использован."
         return ""
 
-    def launch(self, role, call, ticket, now, *, fingerprint=""):
+    def launch(self, role, call, ticket, now, *, fingerprint="", fresh=False):
+        if fresh:
+            for entry in self.assignments:
+                entry.counts_toward_task = False
+            self.rejected_pairs.clear()
+            self.stalled_rounds = 0
+            self.fix = FixEvidence()
         self.waits.clear()
         self.requested = True
         phase = self.phase
         # A replacement shares its pair. A clarification starts a new run with the old budget.
         pair = self.pair(phase)
         run = self.gate.run if self.gate else self.turn
-        pair_id = next((a.pair_id for a in pair.values()), f"{run}/{len(self.assignments)}")
+        pair_id = next((a.pair_id for a in pair.values()), f"{run}/{self.requests}/{len(self.assignments)}")
         if old := self._replacement(role):
             old.retire()
             self.recoveries.append(phase + role)
@@ -683,8 +706,13 @@ class ReviewSession:
                 return
         if entry.child != event.agent or not turn.finish(event.verdict):
             return
-        if self.closed or entry.scope == "previous_request":
-            # A late finish releases the role but has no say over another user's request.
+        if self.closed:
+            return
+        if entry.scope == "previous_request":
+            # A progress question invalidates votes but does not erase the task budget.
+            if entry.counts_toward_task and event.verdict == "CHANGES":
+                self.record_objection(entry, event)
+                self._reject(entry)
             return
         if event.verdict == "CHANGES":
             self.record_objection(entry, event)
@@ -723,7 +751,7 @@ class ReviewSession:
             completion, reason = "BLOCKED", self.gate.loss_reason
         if self.disputed:
             completion, reason = "DISPUTED", DISPUTE_MESSAGE
-        elif self.retry_limit and not closed:
+        elif self.retry_limit and not closed and not self.question:
             completion, reason = "BLOCKED", self.retry_limit
         elif self.ready and not closed:
             completion = self.final.get("status", "READY")
@@ -735,7 +763,8 @@ class ReviewSession:
                     stage="question" if self.skip and not self.requested else phase,
                     initial=len(self.votes(INITIAL)), final=len(self.votes(FINAL)), roles=roles,
                     findings=self.review_questions(), busy=self.busy or bool(self.gate and self.gate.busy()),
-                    reason=reason, closed=bool(closed or self.disputed), reminders=self.idle_reminders)
+                    reason=reason, closed=bool(closed or self.disputed), reminders=self.idle_reminders,
+                    rejected_rounds=self.rejected_rounds)
 
     def missing(self):
         if self.awaiting_client:
@@ -753,7 +782,11 @@ class ReviewSession:
 
     @property
     def question(self):
-        return self.skip and not self.requested and not self.busy
+        if not self.skip or self.requested or self.writing or self.workers.missing or self.awaiting_client:
+            return False
+        # A known read-only reviewer can finish the previous request while the author answers.
+        return all(not a.running or (a.scope == "previous_request" and a.known_reader)
+                   for a in self.assignments)
 
     def replay_stop(self, key):
         previous = self.stops.get(key)

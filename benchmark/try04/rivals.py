@@ -132,11 +132,15 @@ def finish(root, groups, variant):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("stage", choices=("solve", "grade", "compare"))
     parser.add_argument("--jobs", type=int, default=6, choices=range(1, 13))
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     root = args.root.resolve()
     _, error = experiment.quota_ceiling(required=True)
     if error:

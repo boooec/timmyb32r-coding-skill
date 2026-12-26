@@ -127,5 +127,6 @@ def export(root, items, tasks):
         writer = csv.DictWriter(stream, fieldnames=rows[0])
         writer.writeheader()
         writer.writerows(rows)
-    (root / "summary.json").write_text(json.dumps(scores, indent=2))
-    print(json.dumps(scores, indent=2))
+    summary = {"quality_gate": "off", "scores": scores}
+    (root / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2))

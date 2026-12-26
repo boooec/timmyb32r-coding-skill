@@ -616,6 +616,8 @@ def build(output, *, prior=None, jobs=4, generate=False, max_calls=0):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--prior-bank", type=Path)
@@ -630,7 +632,9 @@ def main():
         type=int,
         help="Maximum uncached calls (required with --generate)",
     )
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     if args.jobs < 1 or (args.max_calls is not None and args.max_calls < 0):
         parser.error("jobs must be positive and max-calls nonnegative")
     if args.generate != (args.max_calls is not None):

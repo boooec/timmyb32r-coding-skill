@@ -212,6 +212,8 @@ def run(args):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, action="append", required=True)
     parser.add_argument("--skill-root", type=Path, required=True)
@@ -221,7 +223,9 @@ def main():
     parser.add_argument("--jobs", type=int, default=3, choices=range(1, 5))
     parser.add_argument("--attempts", type=int, default=2, choices=(1, 2))
     parser.add_argument("--max-weekly-used", type=int, default=95, choices=range(1, 101))
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     error = diagnostic.model.codex_only_error('witness_repair')
     if error:
         parser.error(error)

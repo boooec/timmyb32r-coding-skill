@@ -73,7 +73,7 @@ class WitnessCompareTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             output = Path(directory)
             witness_compare.record(output / "plan.json", plan)
-            with (patch.object(sys, "argv", ["compare", "run", "--output", str(output),
+            with (patch.object(sys, "argv", ["compare", "--quality-gate", "off", "run", "--output", str(output),
                                               "--max-bank-calls", "1", "--max-revisions", "2"]),
                   patch.object(witness_compare, "register", return_value=(plan, {}, [], {})),
                   patch.object(witness_compare, "make_stages", return_value=[]),

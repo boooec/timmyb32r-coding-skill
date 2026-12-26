@@ -29,7 +29,7 @@ class InProcessGatesTest(unittest.TestCase):
         for module, argv in cases:
             with self.subTest(module=module.__name__), \
                     patch.object(diagnostic.model, "CLIENT", "dsh"), \
-                    patch.object(sys, "argv", [module.__file__, *argv]), \
+                    patch.object(sys, "argv", [module.__file__, "--quality-gate", "off", *argv]), \
                     self.assertRaises(SystemExit) as caught:
                 module.main()
             self.assertEqual(caught.exception.code, 2)
@@ -38,7 +38,7 @@ class InProcessGatesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             scratch = Path(folder) / "scratch"
             with patch.object(diagnostic.model, "CLIENT", "dsh"), \
-                    patch.object(sys, "argv", [replay.__file__, "--run", "r", "--scratch", str(scratch)]), \
+                    patch.object(sys, "argv", [replay.__file__, "--quality-gate", "off", "--run", "r", "--scratch", str(scratch)]), \
                     self.assertRaises(SystemExit):
                 replay.main()
             self.assertFalse(scratch.exists())
@@ -57,7 +57,7 @@ class SubprocessGatesTest(unittest.TestCase):
         for script, arguments in self.SCRIPTS:
             with self.subTest(script=script):
                 result = subprocess.run(
-                    [sys.executable, "-IB", str(ROOT / script), *arguments],
+                    [sys.executable, "-IB", str(ROOT / script), "--quality-gate", "off", *arguments],
                     env=environment, capture_output=True, text=True, timeout=120,
                 )
                 self.assertEqual(result.returncode, 2, result.stdout)

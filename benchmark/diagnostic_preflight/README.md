@@ -22,8 +22,8 @@ The original author and evaluator protocols are reused. The hidden executable ch
 From repository root, with Python 3.11+, signed-in Codex CLI, and locally prepared Python 3.12 Docker image:
 
 ```sh
-python3 benchmark/diagnostic_preflight/run.py --suite hard --jobs 6
-python3 benchmark/diagnostic_preflight/run.py --suite new --jobs 6
+python3 benchmark/diagnostic_preflight/run.py --quality-gate off --suite hard --jobs 6
+python3 benchmark/diagnostic_preflight/run.py --quality-gate off --suite new --jobs 6
 ```
 
 Runs are stored by default outside the checkout in `$HOME/.cache/timmy-diagnostic-preflight`, separated by suite. Override `TIMMY_PREFLIGHT_OUTPUT`, `TIMMY_PREFLIGHT_DOCKER_DIR` (a Docker-shared directory for Colima) and `TIMMY_PREFLIGHT_IMAGE` as needed. The runner resolves the immutable image ID, freezes all relevant inputs in a manifest and validates preflight/result identity and ancestry on resume. It will not reuse receipts after changes to the task, runner, model, profile or image. Use a fresh directory after changing inputs. Both suites use the same frozen profile from `benchmark/diagnostic_hard_holdout/profiles.json`.
@@ -65,7 +65,7 @@ The apparent retrieval gain is dominated by resolving the conflicting linked-lis
 The detailed [Host audit](host_analysis/analysis.md) classifies every observed loss, records the input/grade/candidate/finding digests, and includes the independently reproduced I/O witnesses. To replay those witnesses against one diagnostic run, prepare the pinned sources and sandbox prerequisites in [the diagnostic README](../diagnostic/README.md), then run:
 
 ```sh
-python3 benchmark/diagnostic_preflight/host_analysis/replay.py \
+python3 benchmark/diagnostic_preflight/host_analysis/replay.py --quality-gate off \
   --run /path/to/diagnostic-host-run \
   --scratch /path/to/private-docker-shared-directory
 ```

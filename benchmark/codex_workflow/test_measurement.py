@@ -94,6 +94,58 @@ class MeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "registered"):
             measure(self.plan, self.cycles, self.scores)
 
+    def test_scope_comparison_counts_all_assignments_and_limits(self):
+        plan = self.plan
+        plan["arms"]["C"] = dict(plan["arms"]["B"], workflow="review")
+        cycles = saved_cycles(plan)
+        order = list(schedule(plan).values())
+        self.assertEqual(len(order), 12)
+        self.assertEqual({row["arm"] for row in order[:3]}, {"A", "B", "C"})
+        self.assertEqual({row["arm"] for row in order[::3]}, {"A", "B", "C"})
+        cycles[lookup(plan, "one", "B", 1)]["tokens"] = 1001
+        del cycles[lookup(plan, "one", "C", 1)]
+        cycles[lookup(plan, "two", "C", 1)].update(protocol=False, reason="DISPUTED")
+        report = measure(plan, cycles, self.scores)
+        self.assertEqual([report["arms"][x]["successful"] for x in "ABC"], [4, 3, 2])
+        self.assertEqual(report["comparison"]["effect_pp"], -25)
+        self.assertEqual(report["comparisons"]["C-A"]["effect_pp"], -50)
+        self.assertEqual(report["comparisons"]["C-B"]["effect_pp"], -25)
+        self.assertEqual(report["arms"]["B"]["reasons"], {"over budget": 1})
+        self.assertEqual(report["arms"]["C"]["assigned"], 4)
+
+    def test_blind_scope_scores_are_distinct_from_correctness(self):
+        plan = self.plan
+        plan["arms"]["C"] = dict(plan["arms"]["B"], workflow="review")
+        cycles = saved_cycles(plan)
+        scores = {"base": {"working": True, "extra": True, "unknown": True}}
+        for run, assignment in schedule(plan).items():
+            cycles[run]["snapshots"]["P4"] = dict(A="working", B="extra", C="unknown")[assignment["arm"]]
+        scope = {"base": {"working": 0, "extra": 7}}
+        arms = measure(plan, cycles, scores, scope)["arms"]
+        self.assertEqual([arms[x]["successful"] for x in "ABC"], [4, 4, 4])
+        self.assertEqual(arms["A"]["scope"], {"assessed": 4, "missing": 0, "affected": 0, "extra_lines": 0})
+        self.assertEqual(arms["B"]["scope"], {"assessed": 4, "missing": 0, "affected": 4, "extra_lines": 28})
+        self.assertEqual(arms["C"]["scope"], {"assessed": 0, "missing": 4, "affected": 0, "extra_lines": 0})
+        for invalid in (-1, True):
+            with self.assertRaisesRegex(ValueError, "scope"):
+                measure(plan, cycles, scores, {"base": {"working": invalid}})
+
+    def test_missing_budget_evidence_cannot_be_a_success(self):
+        run = lookup(self.plan, "one", "B", 1)
+        del self.cycles[run]["seconds"]
+        report = measure(self.plan, self.cycles, self.scores)
+        self.assertEqual(report["arms"]["B"]["successful"], 3)
+        self.assertEqual(report["arms"]["B"]["reasons"], {"missing resource evidence": 1})
+
+    def test_observed_excess_rules_out_success_even_when_incomplete(self):
+        run = lookup(self.plan, "one", "B", 1)
+        for partial in ({"seconds": 121}, {"tokens": 1001, "snapshots": {"P4": "pending"}}):
+            with self.subTest(partial=partial):
+                self.cycles[run] = partial
+                report = measure(self.plan, self.cycles, self.scores)
+                self.assertEqual(report["comparison"]["missing_bounds_pp"], [-25, -25])
+                self.assertEqual(report["arms"]["B"]["reasons"], {"over budget": 1})
+
     def test_resume_and_reassessment_use_existing_snapshots(self):
         missing = lookup(self.plan, "one", "B", 1)
         saved = self.cycles.pop(missing)
@@ -115,6 +167,24 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(resumed["comparison"]["effect_pp"], 0)
         self.assertEqual(resumed["arms"]["B"]["resources"]["tokens"]["total"], 80)
         self.assertEqual(self.cycles, before)
+
+    def test_stop_reason_survives_resource_excess(self):
+        run = lookup(self.plan, "one", "B", 1)
+        for reason in ("DISPUTED", "false block"):
+            with self.subTest(reason=reason):
+                self.cycles[run].update(protocol=False, reason=reason, tokens=1001)
+                arm = measure(self.plan, self.cycles, self.scores)["arms"]["B"]
+                self.assertEqual(arm["successful"], 3)
+                self.assertEqual(arm["reasons"], {reason: 1})
+                self.assertEqual(arm["false_blocks"], int(reason == "false block"))
+                self.assertEqual(arm["false_block_rate"], 0.25 if reason == "false block" else 0)
+
+    def test_known_stop_without_protocol_cannot_succeed(self):
+        run = lookup(self.plan, "one", "B", 1)
+        self.cycles[run] = {"reason": "DISPUTED", "seconds": 4, "tokens": 20}
+        report = measure(self.plan, self.cycles, self.scores)
+        self.assertEqual(report["comparison"]["missing_bounds_pp"], [-25, -25])
+        self.assertEqual(report["arms"]["B"]["reasons"], {"DISPUTED": 1})
 
     def test_false_block_distinguished_from_bad_code(self):
         run = lookup(self.plan, "one", "B", 1)

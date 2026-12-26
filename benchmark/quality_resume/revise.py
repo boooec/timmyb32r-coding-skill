@@ -46,12 +46,16 @@ sources in the implementation and tests fields, without fences. Use no tools.
 
 
 def main(argv=None):
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("draft", type=Path)
     parser.add_argument("task", type=Path)
     parser.add_argument("diagnostic", type=Path)
+    quality_gate.add_option(parser)
     args = parser.parse_args(argv)
+    quality_gate.start(args)
     run = args.run.resolve()
     if run.is_relative_to(HERE.parents[1]):
         parser.error("Use a private run directory outside the checkout")

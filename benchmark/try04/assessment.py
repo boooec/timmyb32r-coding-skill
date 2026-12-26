@@ -119,7 +119,7 @@ def summarize(root, rounds, labels):
             for e in entries
         )
         rows[key] = row
-    summary = {"scores": rows, "labels": labels}
+    summary = {"quality_gate": "off", "scores": rows, "labels": labels}
     temporary = root / "summary.tmp"
     temporary.write_text(json.dumps(summary, ensure_ascii=False, indent=2))
     temporary.replace(root / "summary.json")

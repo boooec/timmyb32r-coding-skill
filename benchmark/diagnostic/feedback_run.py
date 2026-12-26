@@ -501,6 +501,7 @@ def report(output):
     rows = read_rows(output)
     result = feedback_report.summarize(rows)
     result["costs"] = receipt_costs(output, frozen["pairs"])
+    result["quality_gate"] = "off"
     discrepancies = [
         {"key": {field: row[field] for field in ("task_id", "checkpoint", "profile", "repeat")},
          "comparisons": {before + "_to_" + after: feedback_report.compare_pair(row[before], row[after])
@@ -513,6 +514,8 @@ def report(output):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["register", "plan", "diagnose", "run", "report"])
     parser.add_argument("--plan", type=Path)
@@ -521,7 +524,9 @@ def main():
     parser.add_argument("--effort", choices=["low", "medium", "high", "max"], default="medium")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--container-jobs", type=int, default=2)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     model.set_effort(args.effort)
     output = diagnostic.private_output(args.output)
     if args.jobs < 1 or args.container_jobs < 1:

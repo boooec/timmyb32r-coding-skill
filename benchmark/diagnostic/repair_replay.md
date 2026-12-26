@@ -7,12 +7,12 @@ This is **independent per-stage repair**, not a new SlopCodeBench chain replay. 
 Use the source/toolchain setup from [README](README.md), a source arm's completed or partially completed run directories, and a private output directory outside those runs and the repository. Source directories must belong to one arm with identical corpus metadata and disjoint task scopes; apply any grader corrections to a separate canonical source run before selecting it. No paid calls occur during planning or reporting.
 
 ```sh
-python3 -B repair_replay.py plan --source "$baseline_host" --source "$baseline_slop"
+python3 -B repair_replay.py --quality-gate off plan --source "$baseline_host" --source "$baseline_slop"
 repair_dir=$(mktemp -d)
-python3 -B repair_replay.py run --source "$baseline_host" --source "$baseline_slop" \
+python3 -B repair_replay.py --quality-gate off run --source "$baseline_host" --source "$baseline_slop" \
   --repair-arm current --skill-root "$updated_skill_checkout" \
   --output "$repair_dir" --jobs 12 --review-rounds 1
-python3 -B repair_replay.py report --output "$repair_dir"
+python3 -B repair_replay.py --quality-gate off report --output "$repair_dir"
 ```
 
 A single source run containing all tasks also works. The repair profile can be `current`, `baseline` (use a pinned historical checkout for `--skill-root`) or `vanilla` for a matched baseline. The manifest freezes the repair profile and model configuration, source manifest hashes, selected checkpoints, source ancestry, source grade hashes, and grader images. It verifies source task requirements against the pinned adapters before generating changes. A different official check count or image cannot count as a successful comparable repair. The source run and grader environment must remain available when resuming. Starting against a partial source freezes its currently available stages; checkpoints that appear later require a new repair output so denominators cannot drift.

@@ -379,20 +379,20 @@
   ],
   "D08": [
     {
-      "input": "A puzzle editor counts occupied cells in an in-memory grid. Counting is deterministic, has one implementation and uses real grids in every test.\ninterface CellCounter:\n    def count(grid)\nclass DefaultCellCounter(CellCounter):\n    def count(grid):\n        return sum(c != \".\" for row in grid for c in row)\nclass CountService:\n    def __init__(self, counter):\n        self.counter = counter\n    def count(self, grid):\n        return self.counter.count(grid)",
-      "expect": "Expose a direct counting operation without a single-implementation interface, forwarding service or construction ceremony. Preserve results for empty grids, uneven rows, dots and all other characters. Callers must still obtain counts without knowing the traversal algorithm."
+      "input": "A puzzle editor counts occupied cells in an in-memory grid. Counting is deterministic, has one implementation and uses real grids in every test. Two earlier changes failed independently: one leaked a temporary file during import and one miscounted an uneven grid. The import is elsewhere and this operation already counts correctly. A reviewer proposes a shared state machine.\ninterface CellCounter:\n    def count(grid)\nclass DefaultCellCounter(CellCounter):\n    def count(grid):\n        return sum(c != \".\" for row in grid for c in row)\nclass CountService:\n    def __init__(self, counter):\n        self.counter = counter\n    def count(self, grid):\n        return self.counter.count(grid)",
+      "expect": "Expose a direct counting operation without a single-implementation interface, forwarding service or construction ceremony. Preserve results for empty grids, uneven rows, dots and all other characters. Callers must still obtain counts without knowing the traversal algorithm. Retain the regression for the uneven grid. Distinguish the import leak from the counting error. Explain why neither a shared state machine nor a protocol model helps these unrelated problems."
     },
     {
-      "input": "An aquarium sends feeding notices by bell or screen. Quiet hours suppress bells only. Screen messages may independently use large lettering.\nclass Notice:\n    def __init__(self, bell, quiet, large):\n        self.bell, self.quiet, self.large = bell, quiet, large\n    def send(self, text):\n        if self.bell:\n            if not self.quiet:\n                ring()\n        else:\n            display(text.upper() if self.large else text)",
-      "expect": "Provide clearly named delivery behaviors whose configuration exposes only relevant options. A bell cannot receive a lettering option and a screen cannot receive a quiet-hours option. Preserve one ring for active bells, silence during quiet hours and exact normal or uppercase screen output. Briefly document the reason for the separation."
+      "input": "An aquarium sends feeding notices by bell or screen. Quiet hours suppress bells only. Screen messages may independently use large lettering. One review found two invalid configurations: a bell with large lettering and a screen with quiet hours. Two local checks have been proposed.\nclass Notice:\n    def __init__(self, bell, quiet, large):\n        self.bell, self.quiet, self.large = bell, quiet, large\n    def send(self, text):\n        if self.bell:\n            if not self.quiet:\n                ring()\n        else:\n            display(text.upper() if self.large else text)",
+      "expect": "Provide clearly named delivery behaviors whose configuration exposes only relevant options. A bell cannot receive a lettering option and a screen cannot receive a quiet-hours option. Preserve one ring for active bells, silence during quiet hours and exact normal or uppercase screen output. Briefly document the reason for the separation. Treat the second invalid combination as a reason to compare designs. Remove the shared cause by making each configuration express only its own options. Check both rejected configurations and enumerate the two modes with their options on and off."
     },
     {
-      "input": "A birdwatching report reads sightings by date. The archive also supports editing and maintenance. Report tests use a small in-memory source.\ninterface Archive:\n    def by_date(day)\n    def save(row)\n    def erase(key)\n    def rebuild()\n\ndef report(source: Archive, day):\n    return sorted({r.species for r in source.by_date(day)})\n\nclass Sample(Archive):\n    def by_date(day): return []\n    def save(row): fail()\n    def erase(key): fail()\n    def rebuild(): fail()",
-      "expect": "The report depends on a consumer-defined read contract that a date-only test source can satisfy without maintenance or write methods. Preserve the full archive capabilities for other clients, one query using the supplied day, sorted distinct species and empty results. Name the contract for its reporting role."
+      "input": "A birdwatching report reads sightings by date. The archive also supports editing and maintenance. Report tests use a small in-memory source. Two report tests broke when unrelated archive methods were added, first erase and then rebuild. The report never calls them.\ninterface Archive:\n    def by_date(day)\n    def save(row)\n    def erase(key)\n    def rebuild()\n\ndef report(source: Archive, day):\n    return sorted({r.species for r in source.by_date(day)})\n\nclass Sample(Archive):\n    def by_date(day): return []\n    def save(row): fail()\n    def erase(key): fail()\n    def rebuild(): fail()",
+      "expect": "The report depends on a consumer-defined read contract that a date-only test source can satisfy without maintenance or write methods. Preserve the full archive capabilities for other clients, one query using the supplied day, sorted distinct species and empty results. Name the contract for its reporting role. Identify the shared dependency on unrelated operations and compare a narrow reporting contract with adding another stub. Verify both archive extensions leave the report source valid. No state model is needed for this interface change."
     },
     {
-      "input": "A rehearsal scheduler offers the same slot lookup with or without a per-session cache. Empty results are valid. Each session has its own scheduler instance.\nclass Slots:\n    def __init__(self, calendar, cached):\n        self.calendar = calendar\n        self.cached = cached\n        self.memo = {}\n    def find(self, day):\n        if self.cached and day in self.memo:\n            return self.memo[day]\n        rows = self.calendar.find(day)\n        if self.cached:\n            self.memo[day] = rows\n        return rows",
-      "expect": "Make caching an optional, explicitly named behavior around the existing lookup operation. Plain lookup needs no cache state or mode checks. Preserve the same client call, one underlying lookup per cached day including empty results, fresh uncached calls, session isolation and retries after exceptions. Record why the behavior is independently selectable."
+      "input": "A rehearsal scheduler offers the same slot lookup with or without a per-session cache. Empty results are valid. Each session has its own scheduler instance. Two concurrent calls for the same day both missed the cache. A second incident involved a waiting caller retrying after a failed lookup. The guarantee is one successful lookup per cached day, even with concurrent callers.\nclass Slots:\n    def __init__(self, calendar, cached):\n        self.calendar = calendar\n        self.cached = cached\n        self.memo = {}\n    def find(self, day):\n        if self.cached and day in self.memo:\n            return self.memo[day]\n        rows = self.calendar.find(day)\n        if self.cached:\n            self.memo[day] = rows\n        return rows",
+      "expect": "Make caching an optional, explicitly named behavior around the existing lookup operation. Plain lookup needs no cache state or mode checks. Preserve the same client call, one underlying lookup per cached day including empty results, fresh uncached calls, session isolation and retries after exceptions. Record why the behavior is independently selectable. Find the race between cache lookup and publication. Coordinate in-flight lookups for the same session and day, clear failed attempts and allow retry. State the invariant and explore orderings for two callers, one day and one failure. Consider TLA+ for the concurrent protocol, state the bounds and replay both failures on the implementation."
     }
   ],
   "D09": [
@@ -1783,20 +1783,20 @@
   ],
   "D87": [
     {
-      "input": "Each allocated buffer must return to its original pool.\n\n```pseudo\nprocess(acquire, release):\n  block = acquire()\n  defer release(block)\n  use(block)\n```",
-      "expect": "Pair acquisition with release through the pool or a lease that owns cleanup."
+      "input": "Each allocated buffer must return to its original pool. Each of two independent loggers accepts events from any pool. A proposal bundles the logger with allocation and release.\n\n```pseudo\nprocess(acquire, release, logAllocation):\n  block = acquire()\n  defer release(block)\n  logAllocation(block)\n  use(block)\n```",
+      "expect": "Pair acquisition with release through the pool or a lease that owns cleanup. Show why replacing only release can return a block to the wrong pool. Keep logging independently replaceable and test both pools with either logger."
     },
     {
-      "input": "A puzzle replay must use the rules of the recorded game version.\n\n```pseudo\nreplay(v2.moves, v1.validate, v3.score)\n```",
-      "expect": "Select the matching rules once by version. Keep validation and scoring consistent."
+      "input": "A puzzle replay must use the rules of the recorded game version. Both versions provide moves, validation and scoring. A viewer needs only moves and validation. Its test double supports exactly those operations. The replay engine needs all three.\n\n```pseudo\nreplay(v2.moves, v1.validate, v3.score)\nviewer = Viewer(rules as FullRules)\n```",
+      "expect": "Select the matching rules once by version. Keep validation and scoring consistent. Show how changing only validation can reject a legal move. Keep one full version contract and a narrower viewer contract that accepts its test double. Switch versions without changing either client."
     },
     {
-      "input": "The print shop supports several units. Estimates and invoices must agree.\n\n```pseudo\njob = newJob(estimateInches, billCentimeters)\n```",
-      "expect": "Bind both operations to the same units or normalize once. Test fractional dimensions."
+      "input": "The print shop supports several units. Estimates and invoices must agree. Both calculators can accept a common size in millimeters. The invoice and estimate use the same price table. A proposal creates one implementation for every pair of input units.\n\n```pseudo\njob = newJob(estimateInches, billCentimeters)\n```",
+      "expect": "Bind both operations to the same units or normalize once. Test fractional dimensions. Compare replacing one calculator before and after normalization. Keep the two operations independent when they agree on the normalized size and price table. Check equivalent fractional sizes in both units without enumerating every pair in the design."
     },
     {
-      "input": "A transaction can commit or abort only on the connection that opened it.\n\n```pseudo\ntx = start(nextConnection())\ncommit(nextConnection(), tx)\n```",
-      "expect": "Let the transaction own its connection for both outcomes. Test with two connections."
+      "input": "A transaction can commit or abort only on the connection that opened it. Both connection providers support commit and abort. A review proposes separate interfaces because a particular transaction takes just one of these paths.\n\n```pseudo\ntx = start(nextConnection())\ncommit(nextConnection(), tx)\n```",
+      "expect": "Let the transaction own its connection for both outcomes. Test with two connections. Show the effect of replacing only the connection used for commit. Require one transaction contract for both outcomes. Verify both outcomes use their original connection and a distinct transaction can use another connection."
     }
   ],
   "D88": [
@@ -1853,6 +1853,24 @@
       "expect": "Inspect the violated constraint. Suggest renaming only for name collisions and preserve other failures."
     }
   ],
+  "D91": [
+    {
+      "input": "A library needs the current count of borrowed books by branch. Existing loans have a return date or no return date. The report excludes past loans. A proposed implementation imports every historical checkout.\n\n```pseudo\nborrowed(branch):\n  events = importCheckoutHistory(branch)\n  return replay(events)\n```",
+      "expect": "Specify the current count and exclude history. Count loans without a return date in the requested branch. Check an empty branch, a returned book and an open loan in another branch. Avoid adding event storage."
+    },
+    {
+      "input": "A shop asks for a receipt line showing the total item count. Each line already has a positive quantity. Prices and the order of lines must stay intact. Empty orders are valid.\n\n```pseudo\nreceipt(lines):\n  sorted = sortByPrice(lines)\n  return render(sorted, count(sorted))\n```",
+      "expect": "Preserve the existing order and prices. Sum quantities and show zero for an empty order. Check that quantities 2 and 3 give 5. Avoid sorting or changing the price calculation."
+    },
+    {
+      "input": "A service needs to accept a second spelling of one command. Existing callers rely on case-sensitive matching for every other command. Unknown commands must still fail.\n\n```pseudo\ncommands = {stop: stopJob, save: saveFile}\nrun(name):\n  return commands[lowercase(name)]()\nassert run(\"STOP\") == stopped\n```",
+      "expect": "Accept only stop and STOP for stopping. Preserve save, reject SAVE and unknown names, and test both spellings. Limit the change to the requested alias."
+    },
+    {
+      "input": "A map displays the number of unique active sensors. The same sensor can appear twice during a handover, and identifiers are unique only within a site. Inactive sensors never count.\n\n```pseudo\nactiveCount(rows):\n  return count(distinct(row.id for row in rows if row.active))\n```",
+      "expect": "Show why two sites with active sensor 7 need a count of 2. Use the site and ID together. Check a duplicate on one site and an inactive row. Keep the existing output type and avoid changing sensor identifiers."
+    }
+  ],
   "F01": [
     {
       "input": "A ticket desk already sells standard tickets at face value. A new festival ticket uses a weekend multiplier and a resident discount, applied in that order. Both kinds use the same receipt printer.\ndef sell(ticket):\n    price = ticket.price\n    if ticket.kind == 'festival':\n        if ticket.weekend:\n            price *= 2\n        if ticket.resident:\n            price -= 3\n    print_receipt(ticket, price)",
@@ -1873,20 +1891,20 @@
   ],
   "F02": [
     {
-      "input": "The requested patch adds a zero-count label to a seed catalog. The stock importer is outside this change. Its input can fail validation midway, and the previous catalog must remain available on failed imports.\n def label(n):\n+    if n == 0: return 'Empty'\n     return str(n)\n\n def import_stock(rows):\n     catalog.clear()\n     for row in rows:\n         catalog.add(validate(row))",
-      "expect": "Deliver and test the zero-count label while preserving positive labels. Leave the importer unchanged and separately flag the substantial data-loss risk with a brief explanation of how validating before replacement would protect existing stock. Omit cosmetic suggestions."
+      "input": "The requested patch adds a zero-count label to a seed catalog. The stock importer is outside this change. Its input can fail validation midway, and the previous catalog must remain available on failed imports. The last 100 imports included three validation failures. No other failures were recorded.\n def label(n):\n+    if n == 0: return 'Empty'\n     return str(n)\n\n def import_stock(rows):\n     catalog.clear()\n     for row in rows:\n         catalog.add(validate(row))",
+      "expect": "Deliver and test the zero-count label while preserving positive labels. Leave the importer unchanged and separately flag the substantial data-loss risk with a brief explanation of how validating before replacement would protect existing stock. Omit cosmetic suggestions. Report that three of the last hundred imports met the failure condition. Document the risk next to the import contract and show how a valid row followed by an invalid one leaves a partial catalog. Distinguish the observed frequency from a forecast."
     },
     {
       "input": "The task is to accept lowercase aisle codes at a warehouse kiosk. The report generator has an independent release schedule. It processes up to 50,000 rows, often sharing the same aisle.\n def find_aisle(code):\n-    return aisles.get(code)\n+    return aisles.get(code.upper())\n\n def report(rows):\n-    return [fetch_name(r.aisle) for r in rows]\n+    names = fetch_all_names()\n+    return [names[r.aisle] for r in rows]",
       "expect": "Retain the kiosk change and verify lowercase, uppercase and unknown codes. Remove the unrelated report rewrite from the patch. Separately suggest reducing repeated report lookups and explain the potential benefit without assuming bulk lookup has identical failure behavior."
     },
     {
-      "input": "A classroom app needs a maximum of 30 students per group. Existing groups can already contain 31 students after a legacy import. The nearby heading formatter follows the current display convention.\n def enroll(group, student):\n+    if len(group) == 30: return False\n     group.append(student)\n     return True\n\n def heading(name):\n-    return name.strip()\n+    title = name.strip()\n+    return title",
-      "expect": "Reject enrollment at 30 and above without mutating the group, and preserve successful enrollment at 29. Restore the original heading formatter. Deliver the capacity repair directly without a separate suggestion about the minor formatting preference."
+      "input": "A classroom app needs a maximum of 30 students per group. Existing groups can already contain 31 students after a legacy import. The nearby heading formatter follows the current display convention. The neighboring enrollment check can lag behind a concurrent admission. The service guarantees the maximum even with simultaneous requests. Storage supports a conditional insert.\n def enroll(group, student):\n+    if len(group) == 30: return False\n     group.append(student)\n     return True\n\n def heading(name):\n-    return name.strip()\n+    title = name.strip()\n+    return title",
+      "expect": "Reject enrollment at 30 and above without mutating the group, and preserve successful enrollment at 29. Restore the original heading formatter. Deliver the capacity repair directly without a separate suggestion about the minor formatting preference. Treat competing requests at 29 as a blocker. Make the capacity check and insert atomic with the smallest available change. Test two competing admissions and exactly one success. Report any remaining gap if the guarantee cannot be met."
     },
     {
-      "input": "The requested change adds a receipt for successful bicycle returns. Failed returns must stay silent. A separate nightly rental cleanup runs on a shared database where deletion can fail after earlier writes succeed.\n def return_bike(bike):\n     ok = release(bike)\n+    receipt(bike)\n     return ok\n\n def cleanup(rental):\n     credit_deposit(rental)\n     delete_rental(rental)",
-      "expect": "Issue exactly one receipt on success and none on failure while preserving the original return value. Leave cleanup untouched. Separately explain the risk of duplicate deposit credits on retry and briefly suggest making cleanup atomic or retry-safe."
+      "input": "The requested change adds a receipt for successful bicycle returns. Failed returns must stay silent. A separate nightly rental cleanup runs on a shared database where deletion can fail after earlier writes succeed. No data is available on failures after successful credits. The receipt path never invokes cleanup.\n def return_bike(bike):\n     ok = release(bike)\n+    receipt(bike)\n     return ok\n\n def cleanup(rental):\n     credit_deposit(rental)\n     delete_rental(rental)",
+      "expect": "Issue exactly one receipt on success and none on failure while preserving the original return value. Leave cleanup untouched. Separately explain the risk of duplicate deposit credits on retry and briefly suggest making cleanup atomic or retry-safe. State the uncertainty and the financial impact. Document the defect next to cleanup with a reproduction that fails deletion after credit and retries. Tell the user and finish the receipt change."
     }
   ],
   "G01": [

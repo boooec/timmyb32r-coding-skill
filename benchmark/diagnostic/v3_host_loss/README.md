@@ -26,7 +26,7 @@ python3 -B -m v3_host_loss.audit \
   --baseline /private/baseline-host --v2 /private/v2-host \
   --v3 /private/v3-remaining-host
 
-python3 -B -m v3_host_loss.replay_witnesses \
+python3 -B -m v3_host_loss.replay_witnesses --quality-gate off \
   --baseline /private/baseline-host --v2 /private/v2-host \
   --v3 /private/v3-remaining-host --python-image python:3.12.13 \
   --scratch /private/docker-shared-scratch

@@ -22,7 +22,7 @@ An underspecified contract does not erase the original official failure. It limi
 Use the pinned source checkouts and sandbox prerequisites in the [diagnostic README](../README.md). Provide a local Python 3.12 Docker image (`docker pull python:3.12.13` when preparing the environment) and choose a Docker-shared temporary directory on Colima. The runner will never pull images during candidate execution.
 
 ```sh
-python3 -B benchmark/diagnostic/host_audit/replay.py \
+python3 -B benchmark/diagnostic/host_audit/replay.py --quality-gate off \
   --run /path/to/diagnostic-current-host \
   --scratch /path/to/private-docker-shared-directory
 ```

@@ -40,7 +40,7 @@ for stage in prepare control route first handoff grade judge summary
 do
     jobs=9
     if [ "$stage" = grade ]; then jobs=3; fi
-    python3 -IB trial.py "$run" "$stage" --jobs "$jobs"
+    python3 -IB trial.py --quality-gate off "$run" "$stage" --jobs "$jobs"
 done
 ```
 
@@ -60,9 +60,9 @@ done
 Повторяем ещё для двух участников все задания по три раза. Это Vanilla и 97 / API Design с чтением материалов по [процедуре Try 03](../try03/README.md). Их новые ответы хранятся отдельно в `references`. Итого ещё 18 решений, 12 продолжений и 18 оценок. Следующие команды тоже расходуют квоту. Выполни их из того же каталога с теми же переменными окружения.
 
 ```sh
-python3 -IB rivals.py "$run" solve --jobs 7
-python3 -IB rivals.py "$run" grade --jobs 3
-python3 -IB rivals.py "$run" compare --jobs 7
+python3 -IB rivals.py --quality-gate off "$run" solve --jobs 7
+python3 -IB rivals.py --quality-gate off "$run" grade --jobs 3
+python3 -IB rivals.py --quality-gate off "$run" compare --jobs 7
 ```
 
 Этапы solve и grade можно начать после подготовки кэша. Для compare нужна готовая основная сводка. Из восьми вариантов выбираем максимальный средний балл без округления. При равенстве предпочтение получает меньший средний объём входа автора с учётом подбора правил. Если совпало и это, берём первый идентификатор по алфавиту.

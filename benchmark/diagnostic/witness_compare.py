@@ -515,6 +515,8 @@ def confirm(output):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     plan_parser = commands.add_parser("plan")
@@ -528,7 +530,9 @@ def main():
     commands.add_parser("confirm")
     for command in commands.choices.values():
         command.add_argument("--output", type=Path, required=True)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     output = diagnostic.private_output(args.output)
     with diagnostic.acquire_output_lock(output):
         if args.command == "plan":

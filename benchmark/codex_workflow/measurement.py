@@ -11,7 +11,7 @@ from statistics import mean, median
 
 
 POINTS = ("P0", "P1", "P2", "P3", "P4", "P5")
-ARMS = ("A", "B")
+COMPARISONS = (("A", "B"), ("A", "B", "C"))
 SAMPLES = 10_000
 
 
@@ -25,10 +25,11 @@ def schedule(plan):
     tasks, repeats = plan["tasks"], plan["repeats"]
     if not tasks or type(repeats) is not int or repeats < 1:
         raise ValueError("Expected registered tasks and positive repeat count")
-    if set(plan["arms"]) != set(ARMS):
-        raise ValueError("Expected two registered arms")
+    arms = next((group for group in COMPARISONS if set(plan["arms"]) == set(group)), None)
+    if not arms:
+        raise ValueError("Expected A and B or A, B and C")
     conditions = []
-    for arm in ARMS:
+    for arm in arms:
         config = dict(plan["arms"][arm])
         if not config.pop("workflow"):
             raise ValueError("Missing installed workflow fingerprint")
@@ -36,14 +37,18 @@ def schedule(plan):
             if not config[field]:
                 raise ValueError(f"Missing {field}")
         conditions.append(config)
-    if _fingerprint(conditions[0]) != _fingerprint(conditions[1]):
-        raise ValueError("A/B conditions differ outside the workflow")
+    if len(set(map(_fingerprint, conditions))) != 1:
+        raise ValueError("Arm conditions differ outside the workflow")
+    limits = conditions[0]["limits"]
+    if not isinstance(limits, dict) or not limits.keys() <= {"seconds", "tokens", "cost"} or any(
+            type(n) not in (int, float) or not math.isfinite(n) or n <= 0 for n in limits.values()):
+        raise ValueError("Expected positive resource limits")
     version = _fingerprint(plan)
     rng = random.Random(plan["seed"])
     pairs = [(task, repeat) for task in sorted(tasks) for repeat in range(1, repeats + 1)]
-    orders = [ARMS, ARMS[::-1]] * (len(pairs) // 2)
-    if len(pairs) % 2:
-        orders.append(rng.choice((ARMS, ARMS[::-1])))
+    rotations = [arms[i:] + arms[:i] for i in range(len(arms))]
+    orders = rotations * (len(pairs) // len(arms))
+    orders.extend(rng.sample(rotations, len(pairs) % len(arms)))
     rng.shuffle(orders)
     assignments = {}
     for (task, repeat), order in zip(pairs, orders, strict=True):
@@ -93,7 +98,7 @@ def contributions(cycles):
     }
 
 
-def _observation(cycle, scores, task):
+def _observation(cycle, scores, task, limits, scope):
     """Separate the independently judged code from completion of the protocol."""
     snapshots = cycle.get("snapshots", {})
     if not snapshots.keys() <= set(POINTS):
@@ -121,12 +126,24 @@ def _observation(cycle, scores, task):
     if protocol and not all(snapshots.get(point) for point in required):
         raise ValueError("Completed cycle lacks a required snapshot")
     reason = cycle.get("reason")
+    over_budget = any(key in cycle and cycle[key] > value for key, value in limits.items())
+    unresolved = "protocol" not in cycle and not reason and not over_budget
+    if over_budget:
+        protocol = False
+        reason = reason or "over budget"
+    elif protocol and not limits.keys() <= cycle.keys():
+        protocol, reason = False, "missing resource evidence"
     if not reason and (missing or not protocol):
         reason = "missing assessment" if missing else "incomplete protocol"
+    final = snapshots.get("P4")
+    extra = scope.get(task["requirements"], {}).get(final) if final else None
+    if extra is not None and (type(extra) is not int or extra < 0):
+        raise ValueError("Expected a nonnegative scope assessment")
     return {
+        "extra_lines": extra,
         "points": outcomes, "code": code, "protocol": protocol,
         "success": code and protocol, "missing": missing, "reason": reason,
-        "could_succeed": missing and False not in verdicts and cycle.get("protocol") is not False,
+        "could_succeed": missing and False not in verdicts and (protocol or unresolved),
         "false_block": reason == "false block" and code and not protocol,
     }
 
@@ -166,7 +183,10 @@ def _resources(cycles):
 def _arm_summary(records, cycles):
     correct = sum(record["code"] for record in records)
     blocked = sum(record["false_block"] for record in records)
+    assessed = [record["extra_lines"] for record in records if record["extra_lines"] is not None]
     return {
+        "scope": {"assessed": len(assessed), "missing": len(records) - len(assessed),
+                  "affected": sum(lines > 0 for lines in assessed), "extra_lines": sum(assessed)},
         "assigned": len(records),
         "successful": sum(record["success"] for record in records),
         "correct_code": correct,
@@ -191,12 +211,12 @@ def _interval(families, seed):
     return [samples[tail - 1], samples[SAMPLES - tail - 1]]
 
 
-def _comparison(plan, pairs):
+def _comparison(plan, pairs, left, right):
     task_deltas = defaultdict(list)
     comparable = defaultdict(list)
     lower, upper = [], []
     for (task, _), pair in pairs.items():
-        a, b = pair["A"], pair["B"]
+        a, b = pair[left], pair[right]
         delta = b["success"] - a["success"]
         task_deltas[task].append(delta)
         if not a["missing"] and not b["missing"]:
@@ -225,7 +245,7 @@ def _comparison(plan, pairs):
     }
 
 
-def measure(plan, cycles, scores):
+def measure(plan, cycles, scores, scope=None):
     """Recompute a report without executing candidates, tests or model calls."""
     assignments = schedule(plan)
     if not cycles.keys() <= assignments.keys():
@@ -235,17 +255,22 @@ def measure(plan, cycles, scores):
     for run, assignment in assignments.items():
         task, arm = assignment["task"], assignment["arm"]
         cycle = cycles.get(run, {})
-        record = _observation(cycle, scores, plan["tasks"][task])
+        record = _observation(cycle, scores, plan["tasks"][task], plan["arms"][arm]["limits"], scope or {})
         if run not in cycles:
             record["reason"] = "missing cycle"
         pairs[task, assignment["repeat"]][arm] = record
         records[arm].append(record)
         usage[arm].append(cycle)
+    comparisons = {"B-A": _comparison(plan, pairs, "A", "B")}
+    if "C" in records:
+        for left in ("A", "B"):
+            comparisons["C-" + left] = _comparison(plan, pairs, left, "C")
     return {
         "registration": _fingerprint(plan),
         "missing_cycles": sorted(assignments.keys() - cycles.keys()),
-        "arms": {arm: _arm_summary(records[arm], usage[arm]) for arm in ARMS},
-        "comparison": _comparison(plan, pairs),
+        "arms": {arm: _arm_summary(records[arm], usage[arm]) for arm in sorted(records)},
+        "comparison": comparisons["B-A"],
+        "comparisons": comparisons,
         "contributions": contributions(cycles),
     }
 
@@ -262,7 +287,7 @@ def main():
     elif args.contributions:
         report = contributions(data["cycles"])
     else:
-        report = measure(data["plan"], data["cycles"], data["scores"])
+        report = measure(data["plan"], data["cycles"], data["scores"], data.get("scope"))
     print(json.dumps(report, sort_keys=not args.schedule, allow_nan=False))
 
 

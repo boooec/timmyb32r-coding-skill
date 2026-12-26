@@ -98,7 +98,7 @@ def plan(corpus, supplemental=None):
 
 
 def replay_command(corpus, arm, output, jobs, skill_root=None, supplemental=None):
-    command = [sys.executable, "-B", str(ROOT / "diagnostic.py"), "all",
+    command = [sys.executable, "-B", str(ROOT / "diagnostic.py"), "all", "--quality-gate", "off",
                "--arm", arm, "--output", str(output), "--jobs", str(jobs)]
     if skill_root is not None:
         command.extend(("--skill-root", str(skill_root)))
@@ -308,6 +308,8 @@ def markdown(result):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus", type=Path, default=ROOT / "corpus.json")
     parser.add_argument("--supplemental", action="store_true", help="include newly non-green V2/V3 targets")
@@ -324,7 +326,10 @@ def main():
     summary = commands.add_parser("report")
     summary.add_argument("roots", type=Path, nargs="+")
     summary.add_argument("--format", choices=("json", "markdown"), default="markdown")
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    if args.action == "replay":
+        quality_gate.start(args)
     from corpus import validate
 
     data = read_json(args.corpus)

@@ -142,11 +142,15 @@ def preflight(image):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--jobs", type=int, default=6)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     if not args.output.is_absolute() or args.jobs < 1:
         parser.error("Use an absolute private output path and positive jobs")
     error = run.model.codex_only_error("contract process pilot")

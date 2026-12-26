@@ -81,6 +81,8 @@ def summary(results):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     for arm in ARMS:
@@ -88,7 +90,9 @@ def main():
     parser.add_argument('--dag', type=Path, nargs=3, metavar=('VANILLA', 'BASELINE', 'CURRENT'), help='Corrected DAG grader receipts, same submissions')
     parser.add_argument('--corpus', type=Path, default=Path(__file__).with_name('corpus.json'))
     parser.add_argument('--jobs', type=int, default=6)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     error = diagnostic.model.codex_only_error('design_compare')
     if error:
         parser.error(error)

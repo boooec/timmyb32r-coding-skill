@@ -22,10 +22,10 @@ class DeltaTest(unittest.TestCase):
         with TemporaryDirectory() as name:
             root = Path(name)
             (root / 'manifest.json').write_text(json.dumps({
-                'arm': 'vanilla', 'model': 'm', 'effort': 'low', 'skill_sha': 'none',
+                'quality_gate': 'off', 'arm': 'vanilla', 'model': 'm', 'effort': 'low', 'skill_sha': 'none',
                 'skill_digest': 'd', 'client': 'dsh',
                 'provenance': {'endpoint': 'https://a.test/anthropic'}, 'tasks': []}))
-            args = SimpleNamespace(skill_root=retry_delta.diagnostic.REPO, run=root,
+            args = SimpleNamespace(quality_gate='off', skill_root=retry_delta.diagnostic.REPO, run=root,
                                    task='scb-code-search', checkpoint=1)
             with patch.object(retry_delta.diagnostic, 'private_output', return_value=root), \
                     patch.object(retry_delta.diagnostic, 'freeze_skill'), \
@@ -47,9 +47,9 @@ class DeltaTest(unittest.TestCase):
         with TemporaryDirectory() as name:
             root = Path(name)
             (root / 'manifest.json').write_text(json.dumps({
-                'arm': 'vanilla', 'model': 'm', 'effort': 'low', 'skill_sha': 'none',
+                'quality_gate': 'off', 'arm': 'vanilla', 'model': 'm', 'effort': 'low', 'skill_sha': 'none',
                 'skill_digest': 'd', 'provenance': {'author_protocol': 'old'}, 'tasks': []}))
-            args = SimpleNamespace(skill_root=retry_delta.diagnostic.REPO, run=root,
+            args = SimpleNamespace(quality_gate='off', skill_root=retry_delta.diagnostic.REPO, run=root,
                                    task='scb-code-search', checkpoint=1)
             with patch.object(retry_delta.diagnostic, 'private_output', return_value=root), \
                     patch.object(retry_delta.diagnostic, 'freeze_skill'), \
@@ -88,7 +88,7 @@ class DeltaTest(unittest.TestCase):
     def test_locked_run_cannot_recover(self):
         with TemporaryDirectory() as name:
             root = Path(name)
-            args = SimpleNamespace(run=root, skill_root=retry_delta.diagnostic.REPO, task='chain', checkpoint=1)
+            args = SimpleNamespace(quality_gate="off", run=root, skill_root=retry_delta.diagnostic.REPO, task='chain', checkpoint=1)
             with retry_delta.diagnostic.acquire_output_lock(root), \
                     patch.object(retry_delta.diagnostic, 'SKILL_ROOT', retry_delta.diagnostic.REPO), \
                     patch.object(retry_delta, 'recover') as recover:

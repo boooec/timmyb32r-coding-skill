@@ -342,7 +342,7 @@ class ReviewWorkflowTest(unittest.TestCase):
             with run.d.acquire_output_lock(root), \
                  patch.object(run,'execute_locked',side_effect=AssertionError('unexpected execution')):
                 with self.assertRaisesRegex(ValueError,'Another benchmark process'):
-                    run.main(['--output',str(root)])
+                    run.main(['--quality-gate', 'off', '--output',str(root)])
 
     def test_interrupted_timeout_write_recovers_draft_without_model_call(self):
         with tempfile.TemporaryDirectory() as directory:

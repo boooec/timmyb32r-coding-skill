@@ -130,13 +130,17 @@ def summarize(rows):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--v2-profile", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--container-jobs", type=int, default=4)
     parser.add_argument("--max-weekly-used", type=int, default=88)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     if args.jobs < 1 or args.container_jobs < 1:
         parser.error("job limits must be positive")
     output = d.private_output(args.output)

@@ -7,8 +7,8 @@ The three arms use the same GPT-6.2 Sol Medium model and instructions: vanilla, 
 Run from the repository root with Python 3.11+, a signed-in Codex CLI, and Docker:
 
 ```sh
-python3 -B benchmark/diagnostic_holdout/run.py --pilot --jobs 3
-python3 -B benchmark/diagnostic_holdout/run.py --jobs 6
+python3 -B benchmark/diagnostic_holdout/run.py --quality-gate off --pilot --jobs 3
+python3 -B benchmark/diagnostic_holdout/run.py --quality-gate off --jobs 6
 ```
 
 The runner stores private candidate/usage/judge receipts and pinned snapshots in an external cache directory (`$HOME/.cache/timmy-diagnostic-holdout`). Set `TIMMY_HOLDOUT_OUTPUT` to choose another private external directory. Use a fresh directory to compare modified profiles. `TIMMY_HOLDOUT_IMAGE` selects the local Python 3.12 Docker image (default `python:3.12.13`). The local experiment used `timmy-scb-diagnostic:20261217`, Python 3.12.13. On Colima, set `TIMMY_HOLDOUT_DOCKER_DIR` to a host directory shared with Docker; keep it private. Candidate execution uses a non-root identity, read-only filesystem, no network and limited resources.

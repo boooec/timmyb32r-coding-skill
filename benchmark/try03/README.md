@@ -39,7 +39,7 @@ for stage in prepare control select first handoff review pairs grade reverse rep
 do
     jobs=9
     if [ "$stage" = grade ]; then jobs=3; fi
-    python3 -IB run.py "$run" "$stage" --jobs "$jobs"
+    python3 -IB run.py --quality-gate off "$run" "$stage" --jobs "$jobs"
 done
 python3 -IB aggregate.py "$run"
 ```

@@ -7,7 +7,7 @@
 ```sh
 umask 077
 run=$(mktemp -d)
-python3 -IB benchmark/quality_resume/revise.py "$run" draft.json task.txt diagnostic.txt
+python3 -IB benchmark/quality_resume/revise.py --quality-gate off "$run" draft.json task.txt diagnostic.txt
 ```
 
 Первая попытка сохраняет `diagnostic.json` со снимком диагностики и отпечатком условия и черновика. Повтори команду с тем же каталогом после прерывания. Исходный файл диагностики после сохранения снимка можно изменить или удалить. Завершённый запрос возвращает сохранённый `revision.json` после проверки отпечатка запроса без нового вызова модели. При изменении условия или черновика возьми новый каталог. Запускай один процесс на каталог.

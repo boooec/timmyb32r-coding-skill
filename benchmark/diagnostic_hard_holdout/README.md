@@ -9,7 +9,7 @@ The 59 checks per arm include order and precedence, transactional failures and r
 With Python 3.11+, signed-in Codex CLI, and a prepared Docker image:
 
 ```sh
-python3 -B benchmark/diagnostic_hard_holdout/run.py --jobs 6
+python3 -B benchmark/diagnostic_hard_holdout/run.py --quality-gate off --jobs 6
 ```
 
 All arms use GPT-6.2 Sol Medium, identical requirements and independent neutral judges scoring correctness, architecture, readability, and tests from 0 to 25. One accepted author sample per stage, except technical transport retries; rule details can be requested up to two at a time. The judge receives prior candidate code and tests on stage 2, without profile identifiers or requested-rule metadata. Own tests are analyzed by the judge; the hidden checks run in a non-root, memory/time/CPU-limited Docker container with no network. Output lives in the external cache `$HOME/.cache/timmy-diagnostic-hard-holdout`. Set `TIMMY_HARD_OUTPUT`, `TIMMY_HARD_IMAGE` and `TIMMY_HARD_DOCKER_DIR` as needed. The default local image is `python:3.12.13`; the observed run used Python 3.12.13 in `timmy-scb-diagnostic:20261217`. The strict runner resolves the actual local image ID and never pulls during grading. It validates fixture, model, profile, runner and image hashes on resume, stage lineage and exact executed-result counts; choose a fresh directory after changes.
@@ -54,7 +54,7 @@ hook-driven multi-round review cycle.
 export TIMMY_HARD_IMAGE=python:3.12.13 # or another already pinned local Python image
 export TIMMY_MODEL=gpt-6.2-sol
 export TIMMY_CLIENT=codex
-python3 -B benchmark/diagnostic_hard_holdout/native_pilot.py \
+python3 -B benchmark/diagnostic_hard_holdout/native_pilot.py --quality-gate off \
   --output "$HOME/native-smoke" --v2-profile "$V2_RECEIPT" \
   --jobs 1 --max-weekly-used 88
 ```

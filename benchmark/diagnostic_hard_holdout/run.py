@@ -284,9 +284,13 @@ def run_chain(task, arm, image, manifest_digest):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--jobs", type=int, default=6)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     error = model.codex_only_error('diagnostic_hard_holdout')
     if error:
         parser.error(error)

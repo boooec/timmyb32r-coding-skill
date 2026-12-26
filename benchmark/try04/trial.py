@@ -55,6 +55,8 @@ def control(folder, task, key, alias):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument(
@@ -71,7 +73,9 @@ def main():
         ),
     )
     parser.add_argument("--jobs", type=int, default=9, choices=range(1, 19))
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     root = args.root.resolve()
     if root.is_relative_to(Path(__file__).resolve().parents[2]):
         parser.error("Use a private working directory outside the checkout")

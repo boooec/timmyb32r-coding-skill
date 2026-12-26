@@ -9,7 +9,7 @@ Both arms make five model calls per stage: planning, authoring, review, revision
 Run with a local Python 3.12 Docker image, using an absolute private output directory outside the checkout. The runner freezes task, profile, harness and image digests, and reuses model receipts with matching prompt hashes. Model receipts stay local. The current profile is the working checkout, so finish the skill build first.
 
 ```sh
-python3 -B benchmark/diagnostic_independent/contract_process.py \
+python3 -B benchmark/diagnostic_independent/contract_process.py --quality-gate off \
   --output "$(mktemp -d "$HOME/contract-process.XXXXXX")" --image python:3.12.13 --jobs 6
 ```
 
@@ -40,7 +40,7 @@ Requires a signed-in Codex CLI, Python 3.11 or later, and a local Docker image (
 ```sh
 lab=$(mktemp -d)
 python3 -B build_profiles.py --output "$lab/profiles.json"
-python3 -B run.py --tasks selection/tasks.json \
+python3 -B run.py --quality-gate off --tasks selection/tasks.json \
   --profiles "$lab/profiles.json" \
   --output "$lab/selection-run" --repeat 2 --jobs 12
 ```
@@ -54,7 +54,7 @@ See [observed results](RESULTS.md) and [machine-readable aggregate](results.json
 To repeat only author self-test execution against completed private receipts, without new model calls, use:
 
 ```sh
-python3 -B regrade_self_tests.py --source "$lab/selection-run" \
+python3 -B regrade_self_tests.py --quality-gate off --source "$lab/selection-run" \
   --docker-dir /path/to/private/docker/shared/dir \
   --output "$lab/self-test-counts.json"
 ```
@@ -64,7 +64,7 @@ This command writes sanitized counts and preserves existing receipts. Self-tests
 For a separate public self-test repair experiment, use the same frozen tasks/profile subset and a private output root after completing confirmation. The command screens all snapshots, applies one attempt to each failed author test suite and only then reruns the hidden checks. It does not replace first-attempt results.
 
 ```sh
-python3 -B repair_self_tests.py --source "$lab/confirmation-run" \
+python3 -B repair_self_tests.py --quality-gate off --source "$lab/confirmation-run" \
   --tasks confirmation/tasks.json --profiles "$lab/confirmation-profiles.json" \
   --output "$lab/confirmation-repair" --docker-dir "$lab/docker" --judge
 ```

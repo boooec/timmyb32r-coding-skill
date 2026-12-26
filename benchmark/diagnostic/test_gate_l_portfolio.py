@@ -58,7 +58,7 @@ class SixthPortfolioTest(unittest.TestCase):
     def test_preparation_does_not_open_drafts_and_records_unready_bank(self):
         descriptor = {"id": "pilot", "kind": "new", "tasks": {"family": 1},
                       "evaluation_role": "development"}
-        plan = {"run_id": "test", "datasets": [descriptor],
+        plan = {"quality_gate": "diagnostic", "run_id": "test", "datasets": [descriptor],
                 "coverage_registration": gate_portfolio.registration([descriptor]),
                 "transitions": {"path": "must-not-open"}}
         bank = {"family": {"1": {"extras": {"L4.schedule": [

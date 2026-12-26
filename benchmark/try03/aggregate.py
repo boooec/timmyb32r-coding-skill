@@ -137,6 +137,7 @@ def aggregate(root):
         for key, position in rank(rows).items()
     ]
     summary = {
+        "quality_gate": "off",
         "ranking": ranking,
         "by_repeat": [
             rank({key: {"mean": row["repeats"][i]} for key, row in rows.items()})

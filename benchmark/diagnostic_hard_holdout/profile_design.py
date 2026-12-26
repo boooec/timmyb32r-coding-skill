@@ -149,11 +149,15 @@ def assess(root, call):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--jobs', type=int, default=16)
     parser.add_argument('--max-weekly-used', type=int, default=92)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     root = d.private_output(args.output)
     run.model_slots = BoundedSemaphore(args.jobs)
     run.quota_limit = args.max_weekly_used

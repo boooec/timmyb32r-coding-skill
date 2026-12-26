@@ -68,13 +68,17 @@ def run_case(output, name, case, profiles):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('--baseline', required=True, type=Path)
     parser.add_argument('--current', type=Path, default=diagnostic.REPO)
     parser.add_argument('--cases', type=Path, default=diagnostic.REPO / 'bench/diagnostic_review_cases.json')
     parser.add_argument('--jobs', type=int, default=6)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     error = diagnostic.model.codex_only_error('review_eval')
     if error:
         parser.error(error)

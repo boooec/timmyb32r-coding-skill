@@ -74,7 +74,7 @@ class BuildTests(unittest.TestCase):
     def test_published_ids_remain_available_when_adding_rules(self):
         _, cards = self.build_fixture()
         expected = {
-            "I": 8, "D": 90, "UI": 16, "N": 13, "F": 2, "G": 46, "C": 14,
+            "I": 8, "D": 91, "UI": 16, "N": 13, "F": 2, "G": 46, "C": 14,
             "P": 2, "OUSTERHOUT": 43,
         }
         for prefix, last in expected.items():

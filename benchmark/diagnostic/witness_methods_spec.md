@@ -153,10 +153,10 @@ D — исходный ответ на одном этапе. Три профи�
 Выполняй команды из `benchmark/diagnostic`. `R2` — путь к исходному приватному прогону с прежним банком, `R3` — к новому. Подготовка окружения описана в [README](README.md#setup-macos-docker).
 
 ```sh
-python3 -B witness_compare.py plan --source "$R2" --output "$R3" --jobs 36 --container-jobs 4
-python3 -B witness_compare.py run --output "$R3" --max-bank-calls 425 --max-revisions 378
-python3 -B witness_compare.py confirm --output "$R3"
-python3 -B witness_compare.py report --output "$R3"
+python3 -B witness_compare.py --quality-gate off plan --source "$R2" --output "$R3" --jobs 36 --container-jobs 4
+python3 -B witness_compare.py --quality-gate off run --output "$R3" --max-bank-calls 425 --max-revisions 378
+python3 -B witness_compare.py --quality-gate off confirm --output "$R3"
+python3 -B witness_compare.py --quality-gate off report --output "$R3"
 ```
 
 Для нового опыта `confirm` сверяет стенд с манифестом, сохранённым на шаге `plan`. Для старых архивов без этого манифеста доступен только `report`.

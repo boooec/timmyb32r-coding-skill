@@ -167,13 +167,17 @@ def verify_prompts(book, items):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument(
         "stage", choices=("prepare", "first", "judge", "grade", "summary")
     )
     parser.add_argument("--jobs", type=int, default=8, choices=range(1, 19))
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     root = args.root.resolve()
     if root.is_relative_to(HERE.parents[1]):
         parser.error("Use a private working directory outside the checkout")

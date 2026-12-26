@@ -17,7 +17,7 @@ class PreparePinTest(unittest.TestCase):
     def test_prepare_pins_the_series_before_downloads(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            with patch("sys.argv", ["holdout.py", str(root), "prepare"]), \
+            with patch("sys.argv", ["holdout.py", "--quality-gate", "off", str(root), "prepare"]), \
                     patch.object(trial.previous, "configure"), \
                     patch.object(holdout, "verify_inputs"), \
                     patch.object(holdout, "requirement", return_value="requirement"), \

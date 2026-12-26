@@ -129,7 +129,7 @@ class HookTests(ReviewHookTestCase):
             return self.send("SubagentStart", **agent, hook_run_id=start_id)
         return self.send("SubagentStart", **agent)
 
-    def launch_pair(self, phase, *, first_start_id=None, identified=False):
+    def launch_pair(self, phase, *, first_start_id=None, identified=False, new_task=False):
         pair = [self.new_agent(role) for role in ROLES]
         if identified:
             for agent in pair:
@@ -137,12 +137,13 @@ class HookTests(ReviewHookTestCase):
                 self.send("PostToolUse", **launch, tool_response=agent)
                 self.send("SubagentStart", **agent)
         else:
-            self.launch(pair[0], phase, start_id=first_start_id)
+            first = {"task_name": "review_new_" + pair[0]["agent_id"], "fork_turns": "none"} if new_task else {}
+            self.launch(pair[0], phase, start_id=first_start_id, **first)
             self.launch(pair[1], phase)
         return pair
 
-    def complete_pair(self, phase, verdict="PASS", *, first_start_id=None, identified=False):
-        first, second = self.launch_pair(phase, first_start_id=first_start_id, identified=identified)
+    def complete_pair(self, phase, verdict="PASS", *, first_start_id=None, identified=False, new_task=False):
+        first, second = self.launch_pair(phase, first_start_id=first_start_id, identified=identified, new_task=new_task)
         self.finish(verdict, **first)
         self.finish(**second)
         return first, second
@@ -261,7 +262,7 @@ class HookTests(ReviewHookTestCase):
             reminder = self.send(event, **fields)["hookSpecificOutput"][
                 "additionalContext"
             ]
-            for word in (*ROLES, "[review]", "[final-review]", "упрощение", "трёх CHANGES", "DISPUTED"):
+            for word in (*ROLES, "[review]", "[final-review]", "упрощение", "проверенный результат", "DISPUTED"):
                 self.assertIn(word, reminder)
         context = self.launch(ARCHITECT)["hookSpecificOutput"]["additionalContext"]
         for message in (context, profile["developer_instructions"]):
@@ -523,7 +524,8 @@ class HookTests(ReviewHookTestCase):
                     self.complete_pair("[review]")
                 version += 1
                 command = f"python3 -B -m unittest test_case_{version}"
-                self.complete_pair(phase, f"CHANGES\nCase {version} fails\nreview-check: app.py | {command}")
+                verdict = f"CHANGES\nCase {version} fails\nreview-check: app.py | {command}"
+                self.complete_pair(phase, verdict, new_task=version == 1)
                 self.assert_blocked()
                 self.verified_fix(source, version, command)
         self.complete_pair("[review]")
@@ -548,7 +550,7 @@ class HookTests(ReviewHookTestCase):
         self.verified_fix(source, 2, command)
         self.assert_closed("Автоповторы остановлены")
 
-    def verified_fix(self, source, version, command):
+    def verified_fix(self, source, version, command, *, reminder=False):
         def report_tests(exit_code):
             call = dict(tool_name="Bash", tool_input={"command": command},
                         tool_use_id=f"check-{version}-{exit_code}")
@@ -559,7 +561,13 @@ class HookTests(ReviewHookTestCase):
         patch = ("*** Begin Patch\n*** Update File: app.py\n@@\n"
                  f"-{source.read_text().strip()}\n+value = {version}\n*** End Patch")
         edit = dict(tool_name="apply_patch", tool_input={"command": patch}, tool_use_id=f"edit-{version}")
-        self.assertEqual(self.send("PreToolUse", **edit), {})
+        result = self.send("PreToolUse", **edit)
+        if reminder:
+            context = result["hookSpecificOutput"]
+            self.assertIn("Отклонённых пар", context["additionalContext"])
+            self.assertNotEqual(context.get("permissionDecision"), "deny")
+        else:
+            self.assertEqual(result, {})
         source.write_text(f"value = {version}\n")
         self.send("PostToolUse", **edit, tool_response={"status": "completed"})
         report_tests(0)
@@ -576,6 +584,7 @@ class HookTests(ReviewHookTestCase):
         self.assertIn("systemMessage", self.send("Stop"))
         self.send("UserPromptSubmit", prompt="Resolve the ownership contract")
         self.send("PostToolUse", tool_name="apply_patch")
+        self.launch_pair("[review]", new_task=True)
         self.assertEqual(self.send("Stop", last_assistant_message=message)["decision"], "block")
 
     def test_architect_cannot_inherit_context_delegate_or_edit(self):

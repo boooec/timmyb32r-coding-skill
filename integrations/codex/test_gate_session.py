@@ -1825,6 +1825,7 @@ class DeliveryTests(unittest.TestCase):
                  "wrong-test", "wrong-file", "unrelated", "extra", "partial", "both", "control")
         for index, fault in enumerate(cases):
             with self.subTest(fault=fault):
+                trace.root["session_id"] = fault
                 trace.send("UserPromptSubmit", prompt="fix")
                 source = root / ("logging.py" if fault in ("wrong-file", "unrelated") else "app.py")
                 (root / "app.py").write_text("stale" if fault == "stale" else "before")

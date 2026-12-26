@@ -3,6 +3,7 @@
 import argparse
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import exercises
@@ -50,12 +51,17 @@ def report(roots, image, scratch):
 
 
 def main():
+    sys.path.insert(0, str(ROOT.parents[1] / "try01"))
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     for arm in ARMS:
         parser.add_argument(f"--{arm}", required=True, type=Path)
     parser.add_argument("--python-image", default="python:3.12.13")
     parser.add_argument("--scratch", type=Path, required=True)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     roots = {arm: getattr(args, arm) for arm in ARMS}
     args.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     print(json.dumps(report(roots, args.python_image, args.scratch), indent=2))

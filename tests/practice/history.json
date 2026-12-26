@@ -1853,6 +1853,24 @@
       "expect": "Handle both stale-write forms for this operation. Preserve other failures and avoid applying the rule to unconditional writes."
     }
   ],
+  "D91": [
+    {
+      "input": "A bilingual guide needs one repository link in the shared toolbar. Both languages use the same toolbar. Preserve the language switch and check the link on narrow screens.\n\n```pseudo\nrenderToolbar(language):\n  addLanguageSwitch(language)\n  for page in pages: page.addRepositoryLink()\n```",
+      "expect": "Record one shared link as the target and preserve language switching. Put the link in the toolbar. Check its destination and visibility in both languages on narrow screens. Leave article content alone."
+    },
+    {
+      "input": "A worker can finish after the next request starts. A late reply must reach its original request. A new request may reuse the same local call number.\n\n```pseudo\nfinish(request):\n  removeCalls(request)\nreceive(reply):\n  return findByNumber(reply.number)\n```",
+      "expect": "Define the result for late and current replies. Retain the original request identity for late delivery while releasing the number for reuse. Test two requests with number 7 and both reply orders. Avoid changing the public numbering scheme."
+    },
+    {
+      "input": "A confirmation arrives after the user switches projects. Only jobs started in ordinary mode may consult local history. A managed job can start before its client is known.\n\n```pseudo\nresolve(job):\n  if currentProject.managed: return waitForClient(job)\n  return lookupHistory(job)\n```",
+      "expect": "Keep the mode at launch and decide from that value. Cover both directions of the project switch and a managed launch without a client. Preserve ordinary lookup and avoid changing the history format."
+    },
+    {
+      "input": "A completed review receives a late read from a superseded reviewer. A pure read must preserve approval. A shell invocation can edit files and must still invalidate it.\n\n```pseudo\nonLateEvent(event):\n  invalidateApproval()\n```",
+      "expect": "Limit the exception to pure reads. Verify a late read preserves approval and a late shell call invalidates it. Preserve all checks on current reviewers and leave the approval protocol alone."
+    }
+  ],
   "F01": [
     {
       "input": "Adding one delivery mode introduces five interdependent wrapper layers with no alternate clients or isolated invariants.\n\ncmd -> manager -> adapter -> registry -> delegate -> actualSend",

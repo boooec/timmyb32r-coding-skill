@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 
 import diagnostic
+import quality_gate
 import slop
 
 EDIT = diagnostic.model.shape(path='string', old='string', new='string')
@@ -108,6 +109,8 @@ def recover_run(args):
     root = diagnostic.private_output(args.run)
     with diagnostic.acquire_output_lock(root):
         source = diagnostic.read(root / 'manifest.json')
+        if source.get("quality_gate") != args.quality_gate:
+            raise ValueError("Quality Gate: incompatible or missing source mode")
         diagnostic.SKILL_MODE = source['arm']
         sha = ('none' if diagnostic.SKILL_MODE == 'vanilla' else subprocess.check_output(
             ['git', '-C', str(diagnostic.SKILL_ROOT), 'rev-parse', 'HEAD'], text=True).strip())
@@ -144,7 +147,9 @@ def main():
     parser.add_argument('task')
     parser.add_argument('checkpoint', type=int)
     parser.add_argument('--skill-root', type=Path, default=diagnostic.REPO)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     try:
         recover_run(args)
     except (ValueError, OSError, KeyError) as error:

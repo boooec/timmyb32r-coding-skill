@@ -83,7 +83,7 @@ class PublicReplayTest(unittest.TestCase):
             red = not grade_result.is_green(row["grade"])
             rows.append({**identity, "observed": red, "status": "caught" if red else "ok",
                          "signals": [], "executions": 1})
-        payload = {"planned": rows, "observations": rows, "grades": [
+        payload = {"quality_gate": "diagnostic", "planned": rows, "observations": rows, "grades": [
             {**row, "dataset": "historical"} for row in grades], "blocked": {}}
         receipt = {"payload": payload, "payload_sha256": feedback_run.fingerprint(payload)}
         with tempfile.TemporaryDirectory() as temp, patch("builtins.print") as output:
@@ -98,10 +98,69 @@ class PublicReplayTest(unittest.TestCase):
             detailed = json.loads(output.call_args.args[0])
             self.assertEqual(detailed["observed_signals_on_drafts"], counts)
             self.assertEqual(detailed["contributions"]["public"]["observed"], counts["full"])
+            with patch.object(public189, "regrade") as regrade, \
+                    patch("sys.argv", ["public189.py", "--capture", temp]), \
+                    self.assertRaisesRegex(ValueError, "registration"):
+                public189.main()
+            regrade.assert_not_called()
             payload["observations"] = rows[:-1]
             path.write_text(json.dumps(receipt))
             with self.assertRaisesRegex(ValueError, "Changed capture"):
                 public189.summarize_capture(path.parent)
+
+    def test_regrade_requires_the_full_registered_matrix(self):
+        descriptor = {**public189.descriptor(), "calibration_jobs": 1}
+        plan = {"quality_gate": "diagnostic", "jobs": 1, "datasets": [descriptor],
+                "run_id": feedback_run.fingerprint(descriptor),
+                "coverage_registration": gate_replay.gate_portfolio.registration([descriptor])}
+        registration = gate_replay._registration(plan)
+        grades = public189.load_grades()
+        pairs = [{**feedback_run.key(row), "dataset": "historical", "prior_specs": [],
+                  "input": {"requirements": ["public"]}} for row in grades]
+        bank = {}
+        for pair in pairs:
+            task, number = pair["task_id"], pair["checkpoint"]
+            contract = gate_replay.gate_portfolio.contract(task, number, ["public"])
+            stage = {"contract": contract, "extras": {}, "witnesses": [{"id": "test"}]}
+            bank.setdefault(task, {})[str(number)] = stage
+        expected, _ = gate_replay.plan_population(pairs, bank)
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(gate_inputs, "load_pairs", return_value=pairs), \
+                patch.object(gate_inputs, "load_grades", return_value=grades), \
+                patch.object(public189, "regrade") as regrade, \
+                patch("sys.argv", ["public189.py", "--capture", temp]):
+            root = Path(temp)
+            (root / ".run.lock").touch()
+            gate_replay._save(root / "registration.json", registration)
+            stand = {"source": "source", "images": {"default": "first", "dynamic_buffer": "second"}}
+            gate_replay._cached_receipt(root / "preflight.json", registration, lambda: stand)
+            folder = root / feedback_run.fingerprint("historical")
+            gate_replay._cached_receipt(folder / "bank.json", descriptor, lambda: bank)
+            capture = root / "observations.json"
+            payload = {"quality_gate": "diagnostic", "blocked": {"historical": "calibration gap"}, "grades": grades,
+                       "readiness": {"bank_fingerprints": {"historical": feedback_run.fingerprint(bank)}},
+                       "planned": expected, "observations": expected}
+            gate_replay._cached_receipt(capture, registration, lambda: payload)
+            with patch.object(public189.slop, "verify_source", return_value=stand["source"]), \
+                    patch.object(public189.slop, "pin_images", return_value=stand["images"]) as pin, \
+                    patch.object(public189, "summarize_capture"):
+                with self.assertRaises(SystemExit):
+                    public189.main()
+                regrade.assert_called_once()
+                regrade.reset_mock()
+                pin.return_value = dict(stand["images"], default="replaced")
+                with self.assertRaisesRegex(ValueError, "stand"):
+                    public189.main()
+                regrade.assert_not_called()
+                pin.return_value = stand["images"]
+            capture.unlink()
+            payload["planned"] = payload["observations"] = expected[::2]
+            gate_replay._cached_receipt(capture, registration, lambda: payload)
+            with patch.object(public189.slop, "verify_source", return_value=stand["source"]), \
+                    patch.object(public189.slop, "pin_images", return_value=stand["images"]), \
+                    self.assertRaisesRegex(ValueError, "Incomplete"):
+                public189.main()
+            regrade.assert_not_called()
 
     def test_regrade_flags_a_changed_result_even_when_both_are_red(self):
         pair = {"task": {}, "task_id": "sample", "checkpoint": 1, "profile": "current",

@@ -4,6 +4,7 @@ from collections import deque
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -33,6 +34,24 @@ def shortest_legal_measurement(capacities, goal, starts_with):
 
 
 class IndependentOracleTests(unittest.TestCase):
+    def test_replay_cli_selects_mode_before_work(self):
+        cwd = Path(__file__).resolve().parents[1]
+        entry = [sys.executable, "-B", "-m", "v3_host_loss.replay_witnesses"]
+        help_text = subprocess.run(entry + ["--help"], cwd=cwd, capture_output=True, text=True, check=True)
+        self.assertIn("--quality-gate", help_text.stdout)
+        with tempfile.TemporaryDirectory() as temp:
+            scratch = Path(temp) / "scratch"
+            args = ["--baseline", temp, "--v2", temp, "--v3", temp, "--scratch", str(scratch)]
+            blocked = subprocess.run(entry + args, cwd=cwd, capture_output=True, text=True)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("Quality Gate: strict", blocked.stderr)
+            self.assertFalse(scratch.exists())
+            enabled = subprocess.run(entry + args + ["--quality-gate", "off"], cwd=cwd,
+                                     capture_output=True, text=True)
+            self.assertIn("Quality Gate: off", enabled.stderr)
+            self.assertTrue(scratch.is_dir())
+            self.assertIn("manifest.json", enabled.stderr)
+
     def test_exclusive_union_sum(self):
         actual = sum(number for number in range(12) if number % 3 == 0 or number % 4 == 0)
         self.assertEqual(actual, 30)

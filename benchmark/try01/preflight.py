@@ -12,4 +12,10 @@ def verify():
 
 
 if __name__ == "__main__":
+    import argparse
+    import quality_gate
+
+    parser = argparse.ArgumentParser(description="Check isolation before benchmarking")
+    quality_gate.add_option(parser)
+    quality_gate.start(parser.parse_args())
     verify()

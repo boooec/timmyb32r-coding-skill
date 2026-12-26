@@ -38,7 +38,8 @@ class PracticeTests(unittest.TestCase):
         indexed = PRACTICE["validate_cases"](cases, rules.keys(), full=False)
         self.assertEqual(len(cases["I01"]), 4)
         self.assertEqual(len(cases["D08"]), 5)
-        self.assertEqual(len(indexed), 9)
+        self.assertEqual(len(cases["F02"]), 2)
+        self.assertEqual(len(indexed), 11)
         exported = PRACTICE["blind"](indexed)
         for key, (_, task) in indexed.items():
             self.assertEqual(exported[key], task["input"])

@@ -18,7 +18,7 @@ class PreparePinTest(unittest.TestCase):
     def test_prepare_pins_the_series_before_any_model_call(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            with patch("sys.argv", ["run.py", str(root), "prepare"]), \
+            with patch("sys.argv", ["run.py", "--quality-gate", "off", str(root), "prepare"]), \
                     patch.dict("os.environ", {"TRY01_MAX_USED": "80"}), \
                     patch.object(run.model, "quota_managed", return_value=True), \
                     patch.object(run.quota, "weekly_usage", return_value=0), \
@@ -77,7 +77,7 @@ class RoutingTests(OfflineCase):
         ):
             with (
                 self.subTest(stage=stage),
-                patch("sys.argv", ["run.py", str(self.root), stage]),
+                patch("sys.argv", ["run.py", "--quality-gate", "off", str(self.root), stage]),
                 patch.object(experiment, "parallel") as launch,
             ):
                 run.main()
@@ -95,7 +95,7 @@ class RoutingTests(OfflineCase):
         cached.write_text("{}")
         with (
             patch.dict("os.environ", TRY01_MAX_USED="90"),
-            patch("sys.argv", ["run.py", str(self.root), "handoff"]),
+            patch("sys.argv", ["run.py", "--quality-gate", "off", str(self.root), "handoff"]),
             patch.object(run, "handoff") as verify,
             patch.object(experiment, "parallel") as launch,
         ):

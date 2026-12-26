@@ -1,7 +1,7 @@
 [
   {"skill": "timmy-code-style", "index": "design", "topic": "Читаемость и корректность", "language": "pseudo", "ids": ["I01", "D62", "D88", "D64", "I02", "I03", "D51", "D52", "I04", "D49", "D50"]},
   {"skill": "timmy-code-style", "index": "design", "topic": "Контракты и компромиссы", "language": "pseudo", "ids": ["I05", "I06", "I07", "I08"]},
-  {"skill": "timmy-code-style", "index": "design", "topic": "Выбор решения", "language": "pseudo", "ids": ["D01", "D02", "D03", "D04"]},
+  {"skill": "timmy-code-style", "index": "design", "topic": "Выбор решения", "language": "pseudo", "ids": ["D01", "D02", "D91", "D03", "D04"]},
   {"skill": "timmy-code-style", "index": "design", "topic": "Границы модулей", "language": "pseudo", "ids": ["D05", "D06", "D61", "D07", "D85", "D08"]},
   {"skill": "timmy-code-style", "index": "design", "topic": "Состояние и алгоритмы", "language": "pseudo", "ids": ["D09", "D54", "D10", "D11", "D79", "D12"]},
   {"skill": "timmy-code-style", "index": "design", "topic": "Ресурсы и перегрузка", "language": "pseudo", "ids": ["D13", "D14", "D55", "D53", "D15", "D84", "D16", "D56"]},

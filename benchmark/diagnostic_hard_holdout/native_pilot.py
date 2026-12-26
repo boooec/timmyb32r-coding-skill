@@ -170,6 +170,8 @@ def register(output, plan):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--v2-profile", type=Path, required=True)
@@ -180,7 +182,9 @@ def main():
                         help="Serialize native authors so sibling solutions never share a live scratch environment")
     parser.add_argument("--timeout", type=int, default=240)
     parser.add_argument("--max-weekly-used", type=int, default=92)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     if d.model.CLIENT != "codex" or min(args.jobs, args.timeout) < 1:
         parser.error("Native pilot requires Codex and positive limits")
     root = d.private_output(args.output)

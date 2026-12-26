@@ -155,6 +155,7 @@ class Assignment:
     closing: dict[str, str] = field(default_factory=dict)
     closures: dict[str, list[str] | None] = field(default_factory=dict)
     scope: Literal["current", "superseded", "previous_request"] = "current"
+    counts_toward_task: bool = True
     candidates: dict[str, Activity] = field(default_factory=dict)
     client: str = ""
     root: str = ""
@@ -175,6 +176,14 @@ class Assignment:
     @property
     def participant(self):
         return self.candidates.get(self.child)
+
+    @property
+    def known_reader(self):
+        # A marked retry may have a confirmed launch and start before the
+        # verdict binds the participant. Only the verdict can count as a vote.
+        agent = self.expected if self.call else self.child
+        actor = self.candidates.get(agent)
+        return bool(actor and actor.started and (not self.child or self.child == agent))
 
     @property
     def objected(self):

@@ -24,7 +24,7 @@ def bank():
 
 def replay_plan(run_id, *datasets, **inputs):
     descriptors = [dict(row, evaluation_role="development") for row in datasets]
-    return {"run_id": run_id, "datasets": descriptors, **inputs,
+    return {"quality_gate": "diagnostic", "run_id": run_id, "datasets": descriptors, **inputs,
             "coverage_registration": gate_replay.gate_portfolio.registration(descriptors)}
 
 
@@ -305,7 +305,7 @@ class GateReplayTest(unittest.TestCase):
                  calibration_jobs=1)
             for name in ("first", "second")
         ]
-        plan = dict(run_id="seventh-resume", datasets=datasets,
+        plan = dict(quality_gate="diagnostic", run_id="seventh-resume", datasets=datasets,
                     coverage_registration=gate_replay.gate_portfolio.registration(datasets))
         first = dict(pair(), dataset="first")
         second = dict(pair(), dataset="second")
@@ -437,7 +437,7 @@ class GateReplayTest(unittest.TestCase):
     def test_coverage_waits_for_every_dataset_calibration_before_loading_drafts(self):
         descriptors = [{"id": name, "kind": "new", "evaluation_role": "development"}
                        for name in ("first", "second")]
-        plan = {"run_id": "synthetic", "datasets": descriptors,
+        plan = {"quality_gate": "diagnostic", "run_id": "synthetic", "datasets": descriptors,
                 "coverage_registration": gate_replay.gate_portfolio.registration(descriptors)}
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(gate_replay.gate_inputs, "load_pairs", return_value=[]) as load_pairs, \

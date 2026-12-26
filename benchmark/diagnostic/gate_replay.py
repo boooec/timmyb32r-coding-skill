@@ -123,18 +123,22 @@ def _families(plan):
     return families
 
 
+def verified_environment(families):
+    with _conditions(None):
+        return {"source": slop.verify_source(), "images": slop.pin_images(True, families=families)}
+
+
 def _preflight(families):
     import gate_l_stand
 
     static = gate_l_stand.static_tool_receipt()
+    environment = verified_environment(families)
     with _conditions(None):
-        source = slop.verify_source()
-        images = slop.pin_images(True, families=families)
         result = subprocess.run([sys.executable, "-B", str(ROOT / "stand_check.py")],
                                 cwd=ROOT, capture_output=True, text=True, timeout=600)
         if result.returncode:
             raise RuntimeError("Stand check failed")
-    return {"source": source, "images": images, "stand": "passed", "static": static}
+    return {**environment, "stand": "passed", "static": static}
 
 
 def _row(pair, source, component, check, applicable=True, reason=None):
@@ -347,8 +351,8 @@ def capture_row(identity, pair, kind, value, folder):
     return _capture_witness(identity, pair, *value, folder)
 
 
-def capture_population(output, pairs, bank, *, jobs=1, capture=capture_row):
-    """Cache each registered observation, and preserve chain order per worker."""
+def plan_population(pairs, bank):
+    """Derive the entire matrix without running candidates or opening results."""
     plan, chains = [], {}
     for pair in sorted(pairs, key=gate_metrics.draft_key):
         task, stage = pair["task_id"], str(pair["checkpoint"])
@@ -359,6 +363,12 @@ def capture_population(output, pairs, bank, *, jobs=1, capture=capture_row):
     keys = [gate_metrics.row_key(row) for row in plan]
     if len(set(keys)) != len(keys):
         raise ValueError("Duplicate planned observation")
+    return plan, chains
+
+
+def capture_population(output, pairs, bank, *, jobs=1, capture=capture_row):
+    """Cache each registered observation, and preserve chain order per worker."""
+    plan, chains = plan_population(pairs, bank)
     _save(output / "planned.json", plan)
 
     def run_chain(entries):
@@ -456,6 +466,7 @@ def _summary(output, planned, observations, grades, verdicts, *, plan, bundle, a
     if (len(planned_keys) != len(hypotheses) or len(observed_keys) != len(clues)
             or observed_keys - planned_keys):
         raise ValueError("Invalid registered hypothesis observations")
+    value["quality_gate"] = plan["quality_gate"]
     value["model_hypotheses"] = {
         "planned": len(hypotheses), "observations": clues,
         "missing": [list(key) for key in sorted(planned_keys - observed_keys)],
@@ -1547,6 +1558,8 @@ def _portfolio_ready(readiness, datasets):
 def run(plan, output, *, verdicts=None, attribution=None, preflight=_preflight, screen_bank=_screen_bank,
         prepare_only=False, capture_only=False):
     """An incomplete run can be continued; a complete run only reads receipts."""
+    if plan.get("quality_gate") != "diagnostic":
+        raise ValueError("Quality Gate: expected a registered diagnostic plan")
     if capture_only and (prepare_only or verdicts is not None or attribution is not None):
         raise ValueError("Capture-only mode cannot include preparation-only or assessments")
     output = diagnostic.private_output(output)
@@ -1588,10 +1601,8 @@ def run(plan, output, *, verdicts=None, attribution=None, preflight=_preflight, 
                                     bind_stand=False)
             if is_resume and preflight is _preflight:
                 import gate_l_stand
-                with _conditions(None):
-                    source = slop.verify_source()
-                    images = slop.pin_images(True, families=_families(plan))
-                if ({"source": source, "images": images, "static": gate_l_stand.static_tool_receipt()}
+                environment = verified_environment(_families(plan))
+                if ({**environment, "static": gate_l_stand.static_tool_receipt()}
                         != {key: stand[key] for key in ("source", "images", "static")}):
                     raise ValueError("Registered stand changed")
             # Use pinned image identities from the initial stand verification
@@ -1677,7 +1688,7 @@ def run(plan, output, *, verdicts=None, attribution=None, preflight=_preflight, 
                 except (FileNotFoundError, RuntimeError, subprocess.SubprocessError) as error:
                     blocked[descriptor["id"]] = f"unavailable input or environment: {type(error).__name__}"
                     retryable = True
-        bundle = {"planned": planned, "observations": observations, "grades": grades,
+        bundle = {"quality_gate": plan["quality_gate"], "planned": planned, "observations": observations, "grades": grades,
                   "blocked": blocked, "auxiliary": auxiliary, "calibration": calibration}
         bundle["readiness"] = readiness
         if not retryable:
@@ -1711,7 +1722,11 @@ def main(argv=None):
     parser.add_argument("--r3", type=Path, help="independent method archive root")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--local-calibration", action="store_true", help="run only bundled synthetic fixtures")
+    import quality_gate
+
+    quality_gate.add_option(parser, mode="diagnostic")
     args = parser.parse_args(argv)
+    mode = quality_gate.start(args, mode="diagnostic")
     registering = args.register_public or args.register_historical
     if args.contributions and (registering or args.capture_only or args.prepare_only or args.local_calibration):
         parser.error("--contributions is an assessment report option")
@@ -1735,7 +1750,7 @@ def main(argv=None):
                 "clean_attempts": len(clean),
                 "executions": len(clean) + sum(len(item.get("attempts", [])) for item in assigned),
             }
-        print(json.dumps({"scope": calibration["scope"], "checks": checks}, indent=2))
+        print(json.dumps({"quality_gate": mode, "scope": calibration["scope"], "checks": checks}, indent=2))
         return int(any(row["status"] != "accepted" for row in checks.values()))
     if registering:
         if not args.plan or args.plan.exists() or args.output or args.verdicts:
@@ -1756,17 +1771,20 @@ def main(argv=None):
         else:
             parser.error("Historical registration requires both --r1 and --r3")
         descriptor.update(calibration_jobs=args.jobs, evaluation_role="development")
-        plan = {"run_id": feedback_run.fingerprint(descriptor), "datasets": [descriptor], "jobs": args.jobs,
+        plan = {"quality_gate": mode, "run_id": feedback_run.fingerprint(descriptor), "datasets": [descriptor], "jobs": args.jobs,
                 "coverage_registration": gate_portfolio.registration([descriptor])}
         _save(args.plan, plan)
         return 0
     if not args.plan or not args.output or args.r1 or args.r3:
         parser.error("Replay needs --plan and --output")
-    result = run(diagnostic.read(args.plan), args.output,
+    plan = diagnostic.read(args.plan)
+    if plan.get("quality_gate") != mode:
+        parser.error("Quality Gate: expected a registered diagnostic plan")
+    result = run(plan, args.output,
                  verdicts=diagnostic.read(args.verdicts) if args.verdicts else None,
                  attribution=diagnostic.read(args.attribution) if args.attribution else None,
                  prepare_only=args.prepare_only, capture_only=args.capture_only)
-    summary = {"status": result["status"], "reason": result.get("reason"), "blocked": result.get("blocked", {})}
+    summary = {"quality_gate": mode, "status": result["status"], "reason": result.get("reason"), "blocked": result.get("blocked", {})}
     if "drafts" in result:
         summary.update(drafts=result["drafts"], observations=result["observations"])
     if args.contributions and "report" in result:

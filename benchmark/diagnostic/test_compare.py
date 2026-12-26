@@ -58,11 +58,11 @@ class ComparisonTest(unittest.TestCase):
                     compare.summarize(root)
 
     def test_cross_arm_author_receipts_rejected(self):
-        base = {"skill_sha": "sha", "skill_digest": "digest", "arm": "baseline",
+        base = {"quality_gate": "off", "skill_sha": "sha", "skill_digest": "digest", "arm": "baseline",
                 "model": "model", "effort": "medium", "tasks": [], "client": "codex",
                 "provenance": {"author_protocol": "protocol"}}
         diagnostic.validate_author_source(base, base)
-        for field in ("arm", "skill_digest"):
+        for field in ("arm", "skill_digest", "quality_gate"):
             with self.assertRaisesRegex(ValueError, field):
                 diagnostic.validate_author_source(base, base | {field: "different"})
 

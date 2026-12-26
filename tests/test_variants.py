@@ -64,7 +64,7 @@ class VariantTests(unittest.TestCase):
         entry = self.root / "skills/timmy-code-style/SKILL.md"
         prefix, core, _ = VARIANTS["core_section"]("code-style", entry.read_text())
         values = self.generated[entry].split(VARIANTS["INDEX_START"] + "\n", 1)[1].split("\nRule index.", 1)[0]
-        changed_core = core.replace("Учти задачу", "Учитывай задачу")
+        changed_core = core.replace("Решай поставленную задачу", "Решай задачу")
         changed_values = values.replace("Сквозная корректность.", "Корректность всей цепочки.", 1)
         self.assertNotEqual(core, changed_core)
         self.assertNotEqual(values, changed_values)

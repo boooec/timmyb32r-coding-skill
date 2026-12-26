@@ -46,7 +46,7 @@ quota_value = None
 quota_time = 0.0
 quota_limit = 88
 
-def frozen_profile(revision):
+def frozen_profile(revision, *, detail_ids=None):
     if revision is None:
         return ''
     def show(path, optional=False):
@@ -65,7 +65,8 @@ def frozen_profile(revision):
     rules = tomllib.loads(show('tools/rules.toml'))
     sections = [show(path) for path in PATHS]
     sections.extend(show(path, optional=True) for path in DETAIL_PATHS)
-    detail_ids = (*RULE_IDS,*NEW_RULE_IDS) if revision == 'workspace-snapshot' else RULE_IDS
+    if detail_ids is None:
+        detail_ids = (*RULE_IDS, *NEW_RULE_IDS) if revision == 'workspace-snapshot' else RULE_IDS
     sections.extend(f"{key} {rules[key]['A']}" for key in detail_ids if key in rules and 'A' in rules[key])
     return '\n\n'.join(filter(None, sections))
 
@@ -90,7 +91,8 @@ def sample(folder, name, prompt, schema=d.WRITER, timeout=1200):
             raise RuntimeError(f'Unconfirmed model call {name}; do not bill again automatically')
     with model_slots:
         if not path.exists():
-            quota()
+            if d.model.quota_managed():
+                quota()
             d.record(intent, {'prompt_sha256':d.model.digest(prompt)})
         return d.model.sample(path,prompt,schema,timeout=timeout,allow_invalid=True)
 
@@ -484,6 +486,8 @@ def freeze_banks(root,tasks):
 
 
 def main(argv=None):
+    import quality_gate
+
     global ROOT, PROFILES, BANK_HASHES, model_slots, docker_slots, quota_limit, quota_value, quota_time
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
@@ -493,7 +497,9 @@ def main(argv=None):
     parser.add_argument('--max-weekly-used', type=int, default=88)
     parser.add_argument('--policy', choices=('A', 'B', 'C'))
 
+    quality_gate.add_option(parser)
     args = parser.parse_args(argv)
+    quality_gate.start(args)
     if args.jobs < 1 or args.container_jobs < 1 or not 1 <= args.max_weekly_used <= 100:
         parser.error('Jobs must be positive and quota threshold must be 1..100')
     ROOT = args.output.resolve()
@@ -529,7 +535,7 @@ def execute_locked(args):
     (ROOT/'profiles').mkdir(exist_ok=True)
     for arm, guidance in profiles.items():
         d.record(ROOT/'profiles'/f'{arm}.json', {'guidance':guidance})
-    manifest={'profiles':PROFILES,'guidance_sha256':digest(profiles),'corpus':corpus,'images':images,
+    manifest={'quality_gate':args.quality_gate,'profiles':PROFILES,'guidance_sha256':digest(profiles),'corpus':corpus,'images':images,
               'tasks':tasks,'bank_sha256':BANK_HASHES,'policy':policy,'pilot_sha256':digest(pilot) if pilot else None,'stress_sha256':digest(stress) if stress else None,'model':d.model.MODEL,'effort':d.model.EFFORT,'client':d.model.CLIENT,
               'runner_sha256':d.model.digest(Path(__file__).read_text()),
               'repository':subprocess.check_output(['git','-C',str(REPO),'rev-parse','HEAD'],text=True).strip(),

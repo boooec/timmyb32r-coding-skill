@@ -330,6 +330,8 @@ def reuse_authors(source, output):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--tasks", type=Path, required=True)
     parser.add_argument("--profiles", type=Path, required=True)
@@ -339,7 +341,9 @@ def main():
     parser.add_argument("--image", default=holdout.IMAGE)
     parser.add_argument("--docker-dir", type=Path)
     parser.add_argument("--reuse-authors", type=Path)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     error = model.codex_only_error('diagnostic_independent')
     if error:
         parser.error(error)

@@ -343,7 +343,12 @@ def main():
         help="Private Docker-shared temporary directory (required for Colima if system TMP is not mounted)",
     )
     parser.add_argument("--jobs", type=int, default=2)
+    sys.path.insert(0, str(ROOT.parent.parent / "try01"))
+    import quality_gate
+
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     sys.path.insert(0, str(args.diagnostic_dir))
@@ -355,7 +360,7 @@ def main():
         args.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     exercises = importlib.import_module("exercises")
     result = report(args.run, exercises, args.python_image, args.scratch, args.jobs)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps({**result, "quality_gate": args.quality_gate}, ensure_ascii=False, indent=2))
     return 0 if all(row["contract_result"] in ("passed", "not_required")
                     for row in result["witnesses"]) else 1
 

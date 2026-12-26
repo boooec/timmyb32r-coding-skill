@@ -74,11 +74,15 @@ def regrade(source, docker_dir):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--docker-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     summary = regrade(args.source.resolve(), args.docker_dir.resolve())
     run.model.write_json_exclusive(args.output, summary, indent=2)
     print(json.dumps(summary, indent=2))

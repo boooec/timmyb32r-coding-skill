@@ -26,7 +26,12 @@ _READ_FUNCTIONS = frozenset({
     "list_mcp_resource_templates",
     "read_mcp_resource",
 })
-READ_TOOLS = _READ_FUNCTIONS | {"clock__curr_time"}
+READ_TOOLS = _READ_FUNCTIONS | {
+    "clock__curr_time",
+    "mcp__arcanum__arcanum_pr_data",
+    "mcp__codex_apps__github_fetch_file",
+    "mcp__codex_apps__github.fetch_file",
+}
 _FUNCTIONS = _READ_FUNCTIONS | {"Bash", "exec_command", "execcommand", "write_stdin", "apply_patch", "wait", "update_plan"}
 _AGENT_CONTROLS = frozenset({"spawn_agent", "wait_agent", "list_agents", "close_agent"})
 _CONTROL_TOOLS = _AGENT_CONTROLS | {"Agent", "wait", "update_plan"}
@@ -73,6 +78,8 @@ def shell_command(args: object) -> str:
 def tool_effect(tool: str, args: object, *, status_command: str = "") -> ToolEffect:
     """Classify a normalized name. The hook separately authorizes roles and launches."""
     if tool in READ_TOOLS:
+        return ToolEffect.READ
+    if tool == "mcp__timmy__gate" and isinstance(args, dict) and args.get("action") in ("status", "doctor"):
         return ToolEffect.READ
     if tool in _CONTROL_TOOLS:
         return ToolEffect.CONTROL
@@ -157,6 +164,18 @@ def inspection(words: list[str]) -> bool:
     return name in SIMPLE_INSPECTIONS
 
 
+# Only a single quoted SELECT over named columns. No SQL expressions or shell expansion.
+_SQLITE_QUERY = re.compile(
+    r"""sqlite3 -readonly -init /dev/null /[a-zA-Z0-9_./-]+ (['"])"""
+    r"SELECT [a-zA-Z_][a-zA-Z0-9_]*(?:,[a-zA-Z_][a-zA-Z0-9_]*)* "
+    r"FROM [a-zA-Z_][a-zA-Z0-9_]* LIMIT [1-9][0-9]{0,2}\1",
+    re.ASCII | re.IGNORECASE,
+)
+_REVIEW_STATUS = re.compile(
+    r'python3 -I -B "\$HOME/\.local/share/timmy-review/review_hook\.py" --status [a-zA-Z0-9_-]+'
+)
+
+
 def read_only_shell(command: str, *, status_command: str = "") -> bool:
     if not isinstance(command, str) or not command.strip() or len(command) > 16384:
         return False
@@ -167,6 +186,8 @@ def read_only_shell(command: str, *, status_command: str = "") -> bool:
             command = wrapper[1]
         # A status query is a read only as the complete command supplied by this run.
         if status_command and command == status_command:
+            return True
+        if _REVIEW_STATUS.fullmatch(command) or _SQLITE_QUERY.fullmatch(command):
             return True
         # shlex strips quotes. A quoted or escaped separator is an argument.
         if re.search(r"""['"][;&|]+['"]|\\[;&|]""", command):

@@ -177,7 +177,7 @@ class SeventhPortfolioTest(unittest.TestCase):
                           "minimum_green_families_per_property": 1},
                       }
         with patch.object(m, "validate_design"), patch("gate_third_report.validate_family_design"):
-            plan = {"run_id": "test", "datasets": [descriptor], "coverage_registration": gate_portfolio.registration([descriptor])}
+            plan = {"quality_gate": "diagnostic", "run_id": "test", "datasets": [descriptor], "coverage_registration": gate_portfolio.registration([descriptor])}
             bank = {"family": {"1": {"extras": {}}}}
             with tempfile.TemporaryDirectory() as path, patch.object(gate_replay.gate_inputs, "load_pairs") as pairs, \
                     patch.object(gate_replay.gate_inputs, "load_grades") as grades:

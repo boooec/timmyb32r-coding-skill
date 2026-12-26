@@ -59,7 +59,7 @@ git -C "$v3" apply "$repo/benchmark/diagnostic/variant-v3.txt"
 Keep the same toolchains and Docker image IDs. [The observed environment](environment.lock.json) records the measured image digests, architecture and pinned Python dependency lists used by the Dockerfile. Building on another platform or with different system packages can produce different image IDs; the benchmark rejects a comparison that mixes image IDs. Match Docker CPU and memory resources and the per-process grading limit across the four profiles. The full comparison used 8 CPUs, 16 GiB and one concurrent container grade per process. First run a pilot in a separate receipt directory:
 
 ```sh
-python3 -B diagnostic.py pilot --arm current --skill-root "$current" \
+python3 -B diagnostic.py --quality-gate off pilot --arm current --skill-root "$current" \
   --output "$run_dir/pilot" --jobs 3 --container-jobs 1
 ```
 
@@ -71,7 +71,7 @@ run_profile() {
   checkout=$2
   label=$3
   for scope in host slop; do
-    python3 -B diagnostic.py all --arm "$arm" --skill-root "$checkout" \
+    python3 -B diagnostic.py --quality-gate off all --arm "$arm" --skill-root "$checkout" \
       --group "$scope" --output "$run_dir/$label-$scope" \
       --jobs 12 --container-jobs 1 || return
   done
@@ -89,7 +89,7 @@ Set `TIMMY_CLIENT=dsh` to use the official [DeepSeek Harness](https://github.com
 ```sh
 export TIMMY_CLIENT=dsh
 export DEEPSEEK_API_KEY=...
-python3 -B diagnostic.py pilot --arm current --skill-root "$current" \
+python3 -B diagnostic.py --quality-gate off pilot --arm current --skill-root "$current" \
   --output "$run_dir/pilot-dsh" --jobs 3 --container-jobs 1
 ```
 
@@ -107,7 +107,7 @@ To replay the failed-stage subset with full preceding chains, see [regressions](
 
 ```sh
 run_dir=$(mktemp -d)
-python3 -B review_eval.py "$run_dir/review" --baseline "$baseline" --current "$current"
+python3 -B review_eval.py --quality-gate off "$run_dir/review" --baseline "$baseline" --current "$current"
 ```
 
 In the completed run, the rubric initially counted 11 unsupported claims across all arms. Independent examination and executable counterexamples showed that all were real issues missing from the rubric. One intended correct example accepted a multibyte buffer and returned the wrong number of bytes. The [adjudication](review_adjudications.json) adds five defects consistently across all arms and identifies the original assessed claims by digest. `adjudicate_reviews.py` recomputes the amended score; these historical claim mappings cannot be reused for a different run.
@@ -126,7 +126,7 @@ Use `--container-jobs` to cap simultaneous Docker grades per process according t
 
 For long SlopCodeBench chains, use `authors` mode in a separate private receipt directory and `all --reuse-authors "$author_run" --wait-authors` in the grading directory. The author can generate later checkpoints as soon as the preceding candidate is available. The grading process verifies the exact input, skill identity and author protocol before reusing a candidate. It waits for the corresponding immutable author receipt, then runs the same official checks and blind review. Both directories retain their respective manifests and can resume independently. To continue generation from a partial compatible source, explicitly use `authors --reuse-authors "$previous_run" --allow-missing-authors`. This allows generation only for missing candidates, with incompatible existing inputs or candidates still rejected. Keep the same task selection and run options when restarting each process.
 
-If a direct SlopCodeBench author repeatedly times out while returning a complete workspace, `retry_delta.py RUN TASK CHECKPOINT --skill-root CHECKOUT` permits a technical recovery with explicit edits. It requires two recorded full-snapshot timeouts at the same checkpoint, validates the public input and source binding, holds the run lock and records the changed author transport. Strict candidate reuse cannot generate a delta. Keep recovered transport visible when interpreting the comparison.
+If a direct SlopCodeBench author repeatedly times out while returning a complete workspace, `retry_delta.py --quality-gate off RUN TASK CHECKPOINT --skill-root CHECKOUT` permits a technical recovery with explicit edits. It requires two recorded full-snapshot timeouts at the same checkpoint, validates the public input and source binding, holds the run lock and records the changed author transport. Strict candidate reuse cannot generate a delta. Keep recovered transport visible when interpreting the comparison.
 
 The [profile variants](variants.md) include a controlled preflight experiment that separates extra contract reasoning from actual loading of detailed rules.
 
@@ -135,11 +135,11 @@ The [independent preflight controls](../diagnostic_preflight/README.md) include 
 The [complete comparison](RESULTS.md) contains all four profiles and 1,864 first submissions. After completing the eight full-scope roots, run the two independent architecture comparisons and regenerate the sanitized [aggregate](results.json):
 
 ```sh
-python3 -B design_compare.py "$run_dir/design-comparison" \
+python3 -B design_compare.py --quality-gate off "$run_dir/design-comparison" \
   --vanilla "$run_dir/vanilla-host" "$run_dir/vanilla-slop" \
   --baseline "$run_dir/baseline-host" "$run_dir/baseline-slop" \
   --current "$run_dir/current-host" "$run_dir/current-slop"
-python3 -B design_compare.py "$run_dir/design-v3-comparison" \
+python3 -B design_compare.py --quality-gate off "$run_dir/design-v3-comparison" \
   --vanilla "$run_dir/vanilla-host" "$run_dir/vanilla-slop" \
   --baseline "$run_dir/baseline-host" "$run_dir/baseline-slop" \
   --current "$run_dir/v3-full-host" "$run_dir/v3-full-slop"
@@ -276,8 +276,10 @@ registration command below first. For a different gate version use a new directo
 The original official counts are 15,254/16,569 with 69 green and 120 red drafts.
 The script checks that each draft keeps its red/green group, total and skipped counts
 and prints both scores for every difference. For exact score equality run
-`python3 -B public189.py --jobs 4` in the same environment. That command exits nonzero
-on any difference. File Query Tool has [known variability](feedback_results.md).
+`python3 -B public189.py --capture "$work/results" --jobs 4` in the same environment. That command exits nonzero
+on any difference. Before regrading, the command verifies the capture receipt,
+registered matrix, exact grade population, source and image IDs. Calibration gaps
+remain visible in the report. An incomplete matrix stops the regrade. File Query Tool has [known variability](feedback_results.md).
 Repeated tests on unchanged submissions have changed individual ordering and Parquet
 outcomes. Keep the original grades for the historical comparison.
 The gate capture is a new measurement. Its summary reports the number of drafts
@@ -609,7 +611,7 @@ Review the public history mapping before generation. For the four pilot tasks, a
 Register the plan before any model calls, including the first drafts:
 
 ```sh
-python3 -B feedback_run.py register --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" --jobs 6 --container-jobs 1
+python3 -B feedback_run.py --quality-gate off register --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" --jobs 6 --container-jobs 1
 ```
 
 Registration binds the plan, public history, seed, budget, provider and code fingerprints. Use the same effort, worker counts and container limit for registration, planning and execution. A change requires a new registered experiment.
@@ -617,7 +619,7 @@ Registration binds the plan, public history, seed, budget, provider and code fin
 After an operator authorizes generation, run the first-comparison author mode for each original source described by the plan. For example, for the first Contract repeat:
 
 ```sh
-python3 -B diagnostic.py authors --arm current --skill-root "$contract" --group slop \
+python3 -B diagnostic.py --quality-gate off authors --arm current --skill-root "$contract" --group slop \
   --task scb-file-query-tool --task scb-dynamic-buffer --task scb-mvvault \
   --task scb-execution-server --output "$run_dir/current-1" --jobs 4
 ```
@@ -627,10 +629,10 @@ Repeat with each distinct profile/repeat directory. For vanilla, omit the skill 
 Once the nine sources are complete, verify the registered conditions and freeze the input snapshots. The plan mode makes no model calls. The run mode requires the explicit approved call budget to match the plan. Choose container concurrency according to the VM resources.
 
 ```sh
-python3 -B feedback_run.py plan --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" --jobs 6 --container-jobs 1
-python3 -B feedback_run.py run --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" \
+python3 -B feedback_run.py --quality-gate off plan --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" --jobs 6 --container-jobs 1
+python3 -B feedback_run.py --quality-gate off run --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" \
   --max-calls 378 --jobs 6 --container-jobs 1
-python3 -B feedback_run.py report --output "$run_dir/feedback"
+python3 -B feedback_run.py --quality-gate off report --output "$run_dir/feedback"
 ```
 
 Reuse the same arguments after interruption. Accepted samples are immutable, and an unconfirmed paid attempt requires reconciliation before the run can continue. The private output contains the anonymous evaluation receipts and mapping. Only publish sanitized aggregates. The report records time and tokens per attempt, including median and 95th percentile. Monetary cost is unknown without provider billing data. Treat positive results as hypotheses for independent validation, using the decision criteria in the specification. The historical leaderboard stays separate.
@@ -649,7 +651,7 @@ Use the previous private plan and its nine completed source directories. Preserv
 previous=/path/to/previous/private/run
 run_dir=$(mktemp -d)
 python3 -B pilot_manifest.py emit "$run_dir/pilot-manifest.json"
-python3 -B public_witness_bank.py --history "$previous/feedback-plan.json" \
+python3 -B public_witness_bank.py --quality-gate off --history "$previous/feedback-plan.json" \
   --output "$run_dir/witness-bank" --jobs 4 --max-calls 84
 python3 -B - "$previous" "$run_dir" <<'PY2'
 import json
@@ -662,9 +664,9 @@ plan["pilot_manifest"] = str(root / "pilot-manifest.json")
 plan["witness_bank"] = str(root / "witness-bank" / "bank.json")
 (root / "feedback-plan.json").write_text(json.dumps(plan, indent=2))
 PY2
-python3 -B feedback_run.py register --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" --jobs 36 --container-jobs 4
-python3 -B feedback_run.py plan --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" --jobs 36 --container-jobs 4
-python3 -B feedback_run.py diagnose --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" --jobs 36 --container-jobs 4
+python3 -B feedback_run.py --quality-gate off register --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" --jobs 36 --container-jobs 4
+python3 -B feedback_run.py --quality-gate off plan --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" --jobs 36 --container-jobs 4
+python3 -B feedback_run.py --quality-gate off diagnose --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" --jobs 36 --container-jobs 4
 ```
 
 `diagnose` runs the public gate and saves evidence for reuse. It makes **zero** model calls. The counters refer to distinct drafts.
@@ -678,9 +680,9 @@ Check the incremental coverage before deciding whether to pay for 378 paired ref
 To run the separate experiment after approval, use the same plan and worker limits.
 
 ```sh
-python3 -B feedback_run.py run --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" \
+python3 -B feedback_run.py --quality-gate off run --plan "$run_dir/feedback-plan.json" --output "$run_dir/feedback" \
   --max-calls 378 --jobs 36 --container-jobs 4
-python3 -B feedback_run.py report --output "$run_dir/feedback"
+python3 -B feedback_run.py --quality-gate off report --output "$run_dir/feedback"
 python3 -B public_feedback_metrics.py "$run_dir/feedback"
 ```
 
@@ -708,13 +710,13 @@ are re-screened against the v4 contract.
 export TIMMY_SCB_CLARIFICATIONS=v4
 private_dir=$(mktemp -d)
 chmod 700 "$private_dir"
-python3 -B ../diagnostic_hard_holdout/codegen_pilot.py \
+python3 -B ../diagnostic_hard_holdout/codegen_pilot.py --quality-gate off \
   --output "$private_dir/pilot-v4" --jobs 12 --container-jobs 4 --max-weekly-used 88
-python3 -B clarified_bank.py --output "$private_dir" \
+python3 -B clarified_bank.py --quality-gate off --output "$private_dir" \
   --prior-bank /path/to/previous-v2-run
-python3 -B ../diagnostic_hard_holdout/codegen_stress.py \
+python3 -B ../diagnostic_hard_holdout/codegen_stress.py --quality-gate off \
   --output "$private_dir/codegen-stress" --jobs 4
-python3 -B clarified_run.py --output "$private_dir" \
+python3 -B clarified_run.py --quality-gate off --output "$private_dir" \
   --jobs 24 --container-jobs 4 --max-weekly-used 88
 ```
 
@@ -755,18 +757,18 @@ From the repository root, using private directories and the pinned SCB cache:
 ```sh
 export TIMMY_SCB_CLARIFICATIONS=v5
 private_dir=$(mktemp -d)
-python3 -B benchmark/diagnostic_hard_holdout/v5_pilot.py \
+python3 -B benchmark/diagnostic_hard_holdout/v5_pilot.py --quality-gate off \
   --output "$private_dir/pilot-v5" --v2-profile /path/to/v2/profiles/current.json \
   --jobs 12 --container-jobs 4 --max-weekly-used 88
 # If the clean pilot ties, compare actual repairs of independent known faults.
-python3 -B benchmark/diagnostic_hard_holdout/v5_stress_repair.py \
+python3 -B benchmark/diagnostic_hard_holdout/v5_stress_repair.py --quality-gate off \
   --output "$private_dir/pilot-v5-stress" --v2-profile /path/to/v2/profiles/current.json \
   --jobs 8 --container-jobs 4 --max-weekly-used 88
-python3 -B benchmark/diagnostic/clarified_bank.py --output "$private_dir" \
+python3 -B benchmark/diagnostic/clarified_bank.py --quality-gate off --output "$private_dir" \
   --prior-bank /path/to/v4-run --jobs 4
-python3 -B benchmark/diagnostic/dynamic_v5.py --output "$private_dir" \
+python3 -B benchmark/diagnostic/dynamic_v5.py --quality-gate off --output "$private_dir" \
   --v2-profile /path/to/v2/profiles/current.json --jobs 24 --container-jobs 4 --max-weekly-used 88
-TIMMY_SCB_CLARIFICATIONS=v4 python3 -B benchmark/diagnostic/dynamic_v5_report.py \
+TIMMY_SCB_CLARIFICATIONS=v4 python3 -B benchmark/diagnostic/dynamic_v5_report.py --quality-gate off \
   --output "$private_dir" --v2 /path/to/v2-run --v3 /path/to/v3-run --v4 /path/to/v4-run \
   --original-training --jobs 4
 ```
@@ -795,10 +797,10 @@ export TIMMY_MODEL=gpt-6.2-sol
 export TIMMY_HARD_IMAGE=python:3.12.13 # use the pinned local image
 pilot_dir=$(mktemp -d "$HOME/timmy-pilot.XXXXXX")
 confirm_dir=$(mktemp -d "$HOME/timmy-confirm.XXXXXX")
-python3 -B benchmark/diagnostic_hard_holdout/profile_ablation_run.py \
+python3 -B benchmark/diagnostic_hard_holdout/profile_ablation_run.py --quality-gate off \
   --output "$pilot_dir" --v2-profile /path/to/v5/profiles/baseline.json \
   --v5-profile /path/to/v5/profiles/current.json --jobs 24 --container-jobs 4
-python3 -B benchmark/diagnostic/dynamic_ablation.py \
+python3 -B benchmark/diagnostic/dynamic_ablation.py --quality-gate off \
   --output "$confirm_dir" --pilot-output "$pilot_dir" --v5-output /path/to/v5 \
   --jobs 24 --container-jobs 4
 ```
@@ -811,10 +813,10 @@ may break a tie in final behavior, and the selection is verified independently
 from its durable judge receipts before Dynamic starts.
 
 ```sh
-python3 -B benchmark/diagnostic_hard_holdout/profile_design.py \
+python3 -B benchmark/diagnostic_hard_holdout/profile_design.py --quality-gate off \
   --output "$pilot_dir" --jobs 16 --max-weekly-used 92
 # In place of the previous confirmation command (before any Dynamic author call):
-python3 -B benchmark/diagnostic/dynamic_ablation.py \
+python3 -B benchmark/diagnostic/dynamic_ablation.py --quality-gate off \
   --output "$confirm_dir" --pilot-output "$pilot_dir" --design-output "$pilot_dir" \
   --v5-output /path/to/v5 --jobs 24 --container-jobs 4
 ```

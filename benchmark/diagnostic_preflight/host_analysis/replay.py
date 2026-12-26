@@ -72,13 +72,18 @@ def main():
     parser.add_argument(
         "--scratch", type=Path, help="Private Docker-shared temporary directory"
     )
+    sys.path.insert(0, str(DIAGNOSTIC.parent / "try01"))
+    import quality_gate
+
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     if args.scratch is not None:
         args.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     sys.path.insert(0, str(DIAGNOSTIC))
     exercises = importlib.import_module("exercises")
     result = report(args.run, exercises, args.python_image, args.scratch)
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    print(json.dumps({**result, "quality_gate": args.quality_gate}, indent=2, ensure_ascii=False))
     return 0 if all(row["status"] == "passed" for row in result["witnesses"]) else 1
 
 

@@ -46,7 +46,7 @@ class BenchmarkCheckpointTest(unittest.TestCase):
         draft_path.write_text(json.dumps(draft), encoding="utf-8")
         task_path.write_text("Return 3", encoding="utf-8")
         diagnostic_path.write_text(first_diagnostic, encoding="utf-8")
-        arguments = list(map(str, (run, draft_path, task_path, diagnostic_path)))
+        arguments = ["--quality-gate", "off", *map(str, (run, draft_path, task_path, diagnostic_path))]
 
         with patch.object(revise.model, "CLIENT", "codex"), \
                 patch.object(model, "isolated_call", side_effect=KeyboardInterrupt):
@@ -91,7 +91,7 @@ class BenchmarkCheckpointTest(unittest.TestCase):
             redirect_stderr(io.StringIO()) as stderr,
             self.assertRaises(SystemExit) as failure,
         ):
-            revise.main([str(inside_checkout), "draft.json", "task.txt", "diagnostic.txt"])
+            revise.main(["--quality-gate", "off", str(inside_checkout), "draft.json", "task.txt", "diagnostic.txt"])
         self.assertEqual(failure.exception.code, 2)
         self.assertIn("outside the checkout", stderr.getvalue())
 
@@ -230,7 +230,7 @@ for event in ({"type": "item.completed", "item": {"type": "agent_message", "text
             encoding="utf-8",
         )
         fake_codex.chmod(0o700)
-        command = [sys.executable, "-IB", "-X", "utf8=0", str(revise.HERE / "revise.py"),
+        command = [sys.executable, "-IB", "-X", "utf8=0", str(revise.HERE / "revise.py"), "--quality-gate", "off",
                    *map(str, (run, draft, task, diagnostic))]
         environment = os.environ | {
             "LC_ALL": "C", "CODEX_HOME": str(account), "TIMMY_CLIENT": "codex",
@@ -249,7 +249,7 @@ for event in ({"type": "item.completed", "item": {"type": "agent_message", "text
 
     def test_revise_rejects_dsh_client_before_any_model_call(self):
         with patch.object(revise.model, "CLIENT", "dsh"), \
-                patch("sys.argv", ["revise.py", str(self.root), "draft", "task", "log"]), \
+                patch("sys.argv", ["revise.py", "--quality-gate", "off", str(self.root), "draft", "task", "log"]), \
                 patch.object(revise, "revise", side_effect=AssertionError), \
                 self.assertRaises(SystemExit) as caught:
             revise.main()

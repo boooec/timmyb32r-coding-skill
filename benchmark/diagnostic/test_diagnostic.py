@@ -139,7 +139,7 @@ class DiagnosticTest(unittest.TestCase):
         def changed_writer(folder, task, material):
             return "a different author prompt"
 
-        base = {"skill_sha": "sha", "skill_digest": "digest", "arm": "current",
+        base = {"quality_gate": "off", "skill_sha": "sha", "skill_digest": "digest", "arm": "current",
                 "model": "model", "effort": "medium", "tasks": [], "client": "codex",
                 "provenance": {"author_protocol": diagnostic.author_protocol(), "grader": "old"}}
         diagnostic.validate_author_source(base, base | {
@@ -225,7 +225,7 @@ class DiagnosticTest(unittest.TestCase):
                                pin_images=lambda *_args, **_kwargs: {})
         with TemporaryDirectory() as root:
             output = Path(root) / "run"
-            command = ["diagnostic.py", "all", "--arm", "vanilla", "--group", "slop",
+            command = ["diagnostic.py", "all", "--quality-gate", "off", "--arm", "vanilla", "--group", "slop",
                        "--slop-profile", "slim", "--task", "slop-a", "--output", str(output)]
             with ExitStack() as stack:
                 stack.enter_context(patch.dict(sys.modules, {"exercises": host, "slop": slop}))
@@ -246,7 +246,7 @@ class DiagnosticTest(unittest.TestCase):
         slop = SimpleNamespace(load_tasks=lambda: [
             {"id": "slop-a", "group": "slop", "lang": "python", "stages": 2}
         ])
-        command = ["diagnostic.py", mode, "--arm", "vanilla", "--group", "host",
+        command = ["diagnostic.py", mode, "--quality-gate", "off", "--arm", "vanilla", "--group", "host",
                    "--output", str(output), *flags]
         with ExitStack() as stack:
             stack.enter_context(patch.dict(sys.modules, {"exercises": host, "slop": slop}))
@@ -389,7 +389,7 @@ class DiagnosticTest(unittest.TestCase):
     def test_resume_only_requires_existing_manifest_without_creating_output(self):
         with TemporaryDirectory() as root:
             output = Path(root) / "missing"
-            with patch.object(sys, "argv", ["diagnostic.py", "all", "--output", str(output),
+            with patch.object(sys, "argv", ["diagnostic.py", "all", "--quality-gate", "off", "--output", str(output),
                                             "--resume-only", "host-a"]):
                 with self.assertRaises(SystemExit) as stopped:
                     diagnostic.main()
@@ -613,7 +613,7 @@ class ClientGateTest(unittest.TestCase):
         self.assertEqual(provenance["endpoint"], "https://api.deepseek.com/anthropic")
 
     def test_author_source_rejects_different_client(self):
-        base = {"skill_sha": "s", "skill_digest": "d", "arm": "current", "model": "m",
+        base = {"quality_gate": "off", "skill_sha": "s", "skill_digest": "d", "arm": "current", "model": "m",
                 "effort": "low", "tasks": [], "client": "codex",
                 "provenance": {"author_protocol": "p", "rule_catalog": "c"}}
         with self.assertRaises(ValueError):
@@ -621,7 +621,7 @@ class ClientGateTest(unittest.TestCase):
         diagnostic.validate_author_source(base, base)
 
     def test_author_source_requires_client(self):
-        destination = {"skill_sha": "s", "skill_digest": "d", "arm": "current", "model": "m",
+        destination = {"quality_gate": "off", "skill_sha": "s", "skill_digest": "d", "arm": "current", "model": "m",
                        "effort": "low", "tasks": [], "client": "codex",
                        "provenance": {"author_protocol": "p", "rule_catalog": "c"}}
         source = {key: value for key, value in destination.items() if key != "client"}
@@ -629,7 +629,7 @@ class ClientGateTest(unittest.TestCase):
             diagnostic.validate_author_source(source, destination)
 
     def test_author_source_rejects_different_endpoint(self):
-        base = {"skill_sha": "s", "skill_digest": "d", "arm": "current", "model": "deepseek-v4-pro",
+        base = {"quality_gate": "off", "skill_sha": "s", "skill_digest": "d", "arm": "current", "model": "deepseek-v4-pro",
                 "effort": "medium", "tasks": [], "client": "dsh",
                 "provenance": {"author_protocol": "p", "rule_catalog": "c",
                                "endpoint": "https://a.test/anthropic"}}
@@ -639,7 +639,7 @@ class ClientGateTest(unittest.TestCase):
             diagnostic.validate_author_source(other, base)
 
     def test_preflight_source_rejects_different_client_and_endpoint(self):
-        manifest = {"skill_sha": "s", "skill_digest": "d", "arm": "current",
+        manifest = {"quality_gate": "off", "skill_sha": "s", "skill_digest": "d", "arm": "current",
                     "model": "deepseek-v4-pro", "effort": "medium", "tasks": [],
                     "client": "dsh"}
         environment = {"author_protocol": "p", "rule_catalog": "c",
@@ -656,7 +656,7 @@ class ClientGateTest(unittest.TestCase):
             manifest, environment))
 
     def test_preflight_source_requires_client(self):
-        manifest = {"skill_sha": "s", "skill_digest": "d", "arm": "current",
+        manifest = {"quality_gate": "off", "skill_sha": "s", "skill_digest": "d", "arm": "current",
                     "model": "m", "effort": "low", "tasks": [], "client": "codex"}
         environment = {"author_protocol": "p", "rule_catalog": "c"}
         prior = {"author_workflow": "plan",

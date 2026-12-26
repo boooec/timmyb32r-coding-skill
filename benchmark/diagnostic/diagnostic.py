@@ -236,7 +236,7 @@ def preflight_source_error(prior, manifest, environment):
         return "The supplied preflight source uses a different author protocol"
     if provenance.get("rule_catalog") != environment.get("rule_catalog"):
         return "The supplied preflight source uses a different rule catalog"
-    for key in ("skill_sha", "skill_digest", "arm", "model", "effort", "tasks"):
+    for key in ("quality_gate", "skill_sha", "skill_digest", "arm", "model", "effort", "tasks"):
         if prior.get(key) != manifest[key]:
             return "The supplied preflight source uses a different profile or model"
     if not prior.get("client") or prior["client"] != manifest.get("client"):
@@ -249,7 +249,7 @@ def preflight_source_error(prior, manifest, environment):
 def validate_author_source(source, destination):
     if source.get("author_workflow", "direct") != destination.get("author_workflow", "direct"):
         raise ValueError("Author receipts use a different workflow")
-    for key in ("skill_sha", "skill_digest", "arm", "model", "effort", "tasks"):
+    for key in ("quality_gate", "skill_sha", "skill_digest", "arm", "model", "effort", "tasks"):
         if source.get(key) != destination[key]:
             raise ValueError(f"Author receipts use a different manifest field: {key}")
     if not source.get("client") or source["client"] != destination.get("client"):
@@ -644,6 +644,8 @@ def schedule_selected(tasks, output, arguments):
 
 
 def main():
+    import quality_gate
+
     global SKILL_ROOT, SKILL_MODE, CONTAINER_GRADERS, AUTHOR_WORKFLOW, PREFLIGHT_SOURCE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["manifest", "pilot", "authors", "all"])
@@ -663,7 +665,10 @@ def main():
     parser.add_argument("--preflight-source", type=Path, help="reuse an identical prior plan receipt in the details workflow")
     parser.add_argument("--wait-authors", action="store_true")
     parser.add_argument("--slop-profile", choices=["slim", "light", "data", "dynamic_buffer", "test_translator", "assets_light", "assets_data", "installer"])
+    quality_gate.add_option(parser)
     arguments = parser.parse_args()
+    if arguments.mode != "manifest":
+        quality_gate.start(arguments)
     if arguments.resume_only and (arguments.mode == "manifest" or arguments.output is None
                                   or not (arguments.output / "manifest.json").is_file()):
         parser.error("--resume-only requires an existing run manifest and a run mode")
@@ -712,7 +717,7 @@ def main():
         environment["slop_image_ids"] = slop.pin_images(arguments.mode == "all", families=families)
         cpus, memory = subprocess.check_output(["docker", "info", "--format", "{{.NCPU}} {{.MemTotal}}"], text=True).split()
         environment["docker_resources"] = {"cpus": int(cpus), "memory_bytes": int(memory), "container_jobs": arguments.container_jobs}
-    manifest = {"skill_sha": sha, "skill_digest": skill_digest(), "arm": SKILL_MODE, "model": model.MODEL, "effort": model.EFFORT,
+    manifest = {"quality_gate": arguments.quality_gate, "skill_sha": sha, "skill_digest": skill_digest(), "arm": SKILL_MODE, "model": model.MODEL, "effort": model.EFFORT,
                 "client": model.CLIENT,
                 "tasks": [task for _, task in tasks], "scope": arguments.group,
                 "provenance": environment}

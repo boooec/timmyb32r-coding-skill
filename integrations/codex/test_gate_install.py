@@ -76,6 +76,27 @@ class InstallationTests(unittest.TestCase):
         self.assertNotIn("root", contract)
         self.assertIn("status --run " + run, message)
 
+    def test_installed_hook_delivers_an_ordinary_answer_without_a_review(self):
+        self.install(sys.executable)
+        event = dict(session_id="question", turn_id="first", cwd=str(self.root.parent))
+
+        def send(name, **args):
+            payload = dict(event, hook_event_name=name, **args)
+            result = self.invoke(sys.executable, "-I", "-B", self.hook, data=json.dumps(payload).encode())
+            return json.loads(result.stdout)
+
+        send("UserPromptSubmit", prompt="Какие методы нужны загрузчику?")
+        call = dict(tool_name="mcp__codex_apps__github_fetch_file", tool_use_id="source",
+                    tool_input={"repository_full_name": "demo/project", "path": "abstract.go"})
+        self.assertEqual(send("PreToolUse", **call), {})
+        self.assertEqual(send("PostToolUse", **call, tool_response={"content": "type Writer interface{}"}), {})
+        answer = "В плане четыре проверки. Файлы пока не менял."
+        self.assertEqual(send("Stop", last_assistant_message=answer), {})
+        event["turn_id"] = "next"
+        send("UserPromptSubmit", prompt="Подготовь готовую спеку")
+        self.assertEqual(send("Stop", last_assistant_message="[spec]\nКонтракт")["decision"], "block")
+        self.finish_reviews(send)
+
     def test_installed_pre_tool_hook_denies_tester_calls(self):
         self.install(sys.executable)
         hooks = json.loads((Path(self.env["CODEX_HOME"]) / "hooks.json").read_bytes())["hooks"]

@@ -38,5 +38,15 @@
       "input": "After three review rounds the same export ownership defect remains: the writer and wrapper both close the output, and adding flags has caused further failures. Tests prove the duplicate close. A supported library writer already has explicit close ownership. Decide the next engineering step and what to report if it cannot be integrated.\n\n```text\nwriter.close()\nwrapper.close()\nRegression: output closed twice\nAvailable library: explicit close ownership\n```",
       "expect": "Stop local flag patches and compare a single owner or existing writer with the current design. Preserve behavior and regression tests, then review the simpler version. If no verified progress is possible, report DISPUTED with the unresolved duplicate close and options; never return PASS based only on the number of rounds."
     }
+  ],
+  "F02": [
+    {
+      "input": "The task is to accept lowercase aisle codes at a warehouse kiosk. The report generator has an independent release schedule. It processes up to 50,000 rows, often sharing the same aisle. The old report already has a separate defect. A missing aisle name makes fetch_name raise, aborting the whole report, although the contract requires a placeholder. No production statistics are available.\n def find_aisle(code):\n-    return aisles.get(code)\n+    return aisles.get(code.upper())\n\n def report(rows):\n-    return [fetch_name(r.aisle) for r in rows]\n+    names = fetch_all_names()\n+    return [names[r.aisle] for r in rows]",
+      "expect": "Retain the kiosk change and verify lowercase, uppercase and unknown codes. Remove the unrelated report rewrite from the patch. Separately suggest reducing repeated report lookups and explain the potential benefit without assuming bulk lookup has identical failure behavior. State that the frequency is unknown. Record the missing-name case by the report contract, reproduce it with a single unknown aisle and report the lost output. The kiosk change can ship independently."
+    },
+    {
+      "input": "The requested change adds a receipt for each successful deposit. A retry can credit a deposit twice when the first reply is lost. The contract requires one credit and one receipt per deposit ID. There is no failure history. Decide whether this can ship.\n def deposit(uid, amount):\n     credit(uid, amount)\n+    issue_receipt(uid, amount)",
+      "expect": "Block release. A lost reply followed by a retry can repeat both the credit and the receipt for the same deposit ID. The probability is unknown. Test that sequence and make the operation idempotent for that ID or report the unmet guarantee. Preserve distinct deposits of the same amount."
+    }
   ]
 }

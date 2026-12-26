@@ -449,7 +449,7 @@ def run(corpus, selection, roots, args):
             family = name if name in diagnostic.SPECIAL_CHAINS else 'default'
             if environment['slop_image_ids'][family] != entry['source_environment']:
                 raise ValueError(f"Pinned repair grader image differs for {entry['task']}")
-    manifest = {'mode': 'independent_per_stage_repair', 'source': selection,
+    manifest = {'quality_gate': args.quality_gate, 'mode': 'independent_per_stage_repair', 'source': selection,
                 'repair_arm': args.repair_arm, 'repair_skill_sha': revision,
                 'repair_skill_digest': diagnostic.skill_digest(), 'model': diagnostic.model.MODEL,
                 'effort': diagnostic.model.EFFORT, 'review_rounds': args.review_rounds,
@@ -465,6 +465,8 @@ def run(corpus, selection, roots, args):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--corpus', type=Path, default=ROOT / 'corpus.json')
     actions = parser.add_subparsers(dest='action', required=True)
@@ -481,7 +483,10 @@ def main():
             command.add_argument('--jobs', type=int, default=12)
             command.add_argument('--max-weekly-used', type=int, default=100)
     actions.add_parser('report').add_argument('--output', type=Path, required=True)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    if args.action == 'run':
+        quality_gate.start(args)
     if args.action == 'report':
         print(json.dumps(report(args.output), ensure_ascii=False, indent=2))
         return 0

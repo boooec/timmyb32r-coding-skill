@@ -16,6 +16,7 @@ holdout = importlib.util.module_from_spec(HOLDOUT_SPEC)
 HOLDOUT_SPEC.loader.exec_module(holdout)
 sys.path.insert(0, str(ROOT / "benchmark" / "try01"))
 import model  # noqa: E402
+import quality_gate  # noqa: E402
 
 SKILL_PATHS = (
     "skills/timmy-code-style/SKILL.md",
@@ -108,6 +109,7 @@ def collect_reviews(directory, revision, workers, cases_path, model_name):
            for index, (variant, case) in enumerate(pairs, 1)}
     (directory / "key.json").write_text(json.dumps(key, indent=2))
     metadata = {
+        "quality_gate": "off",
         "skill_revision": revision,
         "skill_payload_sha256": sha256(skill_text.encode()).hexdigest(),
         "cases_sha256": sha256(cases_path.read_bytes()).hexdigest(),
@@ -181,7 +183,9 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--cases", type=Path, default=ROOT / "bench/holdout_cases.json")
     parser.add_argument("--judge-only", action="store_true")
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    mode = quality_gate.start(args)
     directory = args.directory.resolve()
     cases_path = args.cases.resolve()
     if directory.is_relative_to(ROOT):
@@ -190,6 +194,8 @@ def main():
         parser.error("--workers must be positive")
     if args.judge_only:
         metadata = holdout.load_object(directory / "inputs.json")
+        if metadata.get("quality_gate") != mode:
+            parser.error("Quality Gate: expected a run with the same mode")
         if metadata["cases_sha256"] != sha256(cases_path.read_bytes()).hexdigest():
             parser.error("--cases must match the original run")
         error = judge_reuse_error(metadata, args.model)

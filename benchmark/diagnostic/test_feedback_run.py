@@ -417,7 +417,7 @@ class FeedbackRunTest(unittest.TestCase):
 
         def invoke(mode, *arguments):
             stdout = StringIO()
-            args = ["feedback_run", mode, "--plan", str(plan), "--output", str(output), *arguments]
+            args = ["feedback_run", "--quality-gate", "off", mode, "--plan", str(plan), "--output", str(output), *arguments]
             with patch.object(sys, "argv", args), redirect_stdout(stdout):
                 status = runner.main()
             return status, json.loads(stdout.getvalue())

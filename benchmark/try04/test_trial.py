@@ -56,7 +56,7 @@ class PreparePinTest(unittest.TestCase):
     def test_prepare_pins_the_series_before_any_model_call(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            with patch("sys.argv", ["trial.py", str(root), "prepare"]), \
+            with patch("sys.argv", ["trial.py", "--quality-gate", "off", str(root), "prepare"]), \
                     patch.dict("os.environ", {"TRY01_MAX_USED": "80"}), \
                     patch.object(trial.model, "quota_managed", return_value=True), \
                     patch.object(trial.profiles, "Book", return_value=object()), \
@@ -304,7 +304,7 @@ class TrialTests(unittest.TestCase):
             for stage in ("prepare", "control", "route", "first"):
                 with (
                     self.subTest(stage=stage),
-                    patch("sys.argv", ["trial.py", str(self.root), stage]),
+                    patch("sys.argv", ["trial.py", "--quality-gate", "off", str(self.root), stage]),
                 ):
                     with self.assertRaisesRegex(
                         ValueError, "Rulebook revision changed"

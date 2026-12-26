@@ -140,7 +140,7 @@ def pin_client(run):
     """One run directory is one series: client, endpoint, model and effort never change mid-run."""
     run.mkdir(parents=True, exist_ok=True)
     path = run / "client.json"
-    pinned = {**model.client_identity(), "model": model.MODEL, "effort": model.EFFORT}
+    pinned = {"quality_gate": "off", **model.client_identity(), "model": model.MODEL, "effort": model.EFFORT}
     if not path.exists():
         if any(entry.name not in ("cache", "client.json") for entry in run.iterdir()):
             raise RuntimeError(
@@ -170,6 +170,8 @@ def freeze_tasks(run, stage, tasks):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser()
     parser.add_argument("run", type=Path)
     parser.add_argument(
@@ -189,7 +191,9 @@ def main():
     )
     parser.add_argument("--tasks", default="ABC", choices=["ABC", "AC"])
     parser.add_argument("--jobs", type=int, choices=[1, 2, 3], default=3)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     run = args.run.resolve()
     if run.is_relative_to(sources.HERE.parents[1]):
         parser.error("Use a private run directory outside the checkout")

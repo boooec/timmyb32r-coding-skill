@@ -59,11 +59,15 @@ def chain(output, task, arm, guidance, catalog, image):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--pilot-output', type=Path, required=True)
     parser.add_argument('--max-weekly-used', type=int, default=88)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     output = d.private_output(args.output)
     if output.is_relative_to(args.pilot_output.resolve()) or args.pilot_output.resolve().is_relative_to(output):
         parser.error('Use a separate private confirmation directory')

@@ -405,6 +405,8 @@ def generate(output, history, jobs, *, max_calls):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--history", required=True, type=Path,
                         help="Registered experiment plan; only prior_checkpoints is used")
@@ -412,7 +414,9 @@ def main():
     parser.add_argument("--jobs", default=4, type=int)
     parser.add_argument("--max-calls", required=True, type=int,
                         help="Maximum new generations, 0 to require saved receipts")
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     if args.jobs < 1:
         parser.error("jobs must be positive")
     if model.CLIENT != "codex":

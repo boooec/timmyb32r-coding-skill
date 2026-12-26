@@ -12,15 +12,15 @@ from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gate import contracts
+from gate import contracts, snapshot
 from gate.hook import CLIENT_ERROR, Hook, TESTER, tool_failed
 from gate.launch_history import rejected_spawns, spawn_refused, started_agents, task_name_used
-from gate.messages import (CHECK_INSTRUCTIONS, FOLLOWUP, REMINDER, ROLE_INSTRUCTIONS, START, TASK_PREFIX,
+from gate.messages import (CHECK_INSTRUCTIONS, ROLE_INSTRUCTIONS, START, TASK_PREFIX, followup,
                            assignment_marker, context, deny, matches_phase, retry_marker)
 from gate.persistence import review_status, update_session
 from gate.progress import review_checks
 from gate.session import DISPUTE_MESSAGE, ROLES, UNVERIFIED, Observation, StopDecision, digest
-from gate.tools import ToolEffect, patch_in_project, tool_effect, tool_name
+from gate.tools import ToolEffect, patch_in_project, shell_command, tool_effect, tool_name
 from gate.turn import MCP
 
 
@@ -82,6 +82,23 @@ def _continuation(text):
     if text.startswith("<hook_prompt ") and text.endswith("</hook_prompt>"):
         return text.partition(">")[2].removesuffix("</hook_prompt>")
     return text
+
+
+def inspection_version(event):
+    """Only compare complete snapshots of a small standalone project for the same shell call."""
+    args = event.get("tool_input") or {}
+    command = shell_command(args)
+    if not re.match(r"^(?:(?:/bin/)?(?:ba|z)?sh\s+-l?c\s+['\"])?(?:python3?|sqlite3)(?:\s|$)", command):
+        return ""
+    root = Path(event["cwd"])
+    if not root.is_absolute() or root / (args.get("workdir") or ".") != root:
+        return ""
+    try:
+        if root.resolve().is_relative_to((Path.home() / "arcadia").resolve()):
+            return ""
+        return contracts.digest([str(root), args, snapshot.fingerprint(root)])
+    except (OSError, ValueError):
+        return ""
 
 
 class Hooks:
@@ -167,7 +184,7 @@ class Hooks:
         if session.resume_prompt(cwd, turn, reminder):
             if session.disputed or session.closed:
                 return context("UserPromptSubmit", DISPUTE_MESSAGE if session.disputed else session.closed)
-            message = FOLLOWUP[session.phase]
+            message = followup(session.phase, session.rejected_rounds)
             if session.skip and not session.requested:
                 message = session.missing() or START
             if session.gate:
@@ -175,16 +192,19 @@ class Hooks:
             return context("UserPromptSubmit", message)
         if session.gate:
             self.hook.close(session.gate)
-        session.reset()
+        gate = self.hook.open(event["cwd"], prompt)
+        session.reset(cwd, gate=gate)
         session.requests += 1
         session.turn = turn
-        session.prompt_cwd = cwd
-        session.gate = self.hook.open(event["cwd"], prompt)
         return self.instructions("UserPromptSubmit")
 
     def instructions(self, name):
         session = self.session
-        message = START if session.skip and not session.requested else FOLLOWUP[session.phase]
+        message = START if session.skip and not session.requested else followup(session.phase, session.rejected_rounds)
+        if session.inherited_budget and not session.requested:
+            message += (f" В незавершённой задаче отклонено пар — {session.rejected_rounds}. "
+                        "При продолжении сохрани счёт. Только для новой задачи дай первому агенту "
+                        "первой пары имя с префиксом review_new_.")
         if session.gate:
             message += " " + self.hook.instruction(session.gate)
         return context(name, session.closed or message)
@@ -200,13 +220,14 @@ class Hooks:
             return deny(f"Укажи task_name с префиксом {TASK_PREFIX[session.phase]}.")
         if session.gate and (session.gate.managed or session.gate.client) and not call:
             return deny("Нужен идентификатор вызова spawn_agent.")
+        fresh = session.inherited_budget and str(args.get("task_name", "")).startswith("review_new_")
         if not session.gate:
             session.skip = False
-        if reason := session.can_launch(role):
+        if reason := session.can_launch(role, fresh=fresh):
             return deny(reason)
         ticket = ""
         if role in session.retry_offers:
-            prefix = TASK_PREFIX[session.phase] + "retry_"
+            prefix = TASK_PREFIX[session.phase] + ("new_retry_" if fresh else "retry_")
             marker = assignment_marker(args, prefix)
             ticket = session.retry_offers[role]
             if not marker or not ticket or digest(role + marker) != ticket:
@@ -220,7 +241,7 @@ class Hooks:
                     "Попроси ревьюера повторить вторую строку сразу под вердиктом."
                 )
             session.retry_offers[role] = ""
-        session.launch(role, call, ticket, self.now, fingerprint=fingerprint)
+        session.launch(role, call, ticket, self.now, fingerprint=fingerprint, fresh=fresh)
         return {}
 
     def participant_client(self, launch):
@@ -524,6 +545,15 @@ class Hooks:
                 return {"systemMessage": gate.loss_reason} if gate.loss_reason else {}
             if operation.run or gate or session.closed:
                 return {}
+            if parent and session.rejected_rounds:
+                if version := session.fix.observe(event, tool, call):
+                    session.correction(version)
+            if operation.inspection and operation.phase == "FINISHED":
+                result = _result(event.get("tool_response"))
+                if (self._command_status(result)[1] and not _process_handle(result)
+                        and result.get("status", "completed") in ("completed", "failed")
+                        and operation.inspection == inspection_version(event)):
+                    return {}
         target = args.get("agent_type", "") if spawn else ""
         if not pre and spawn and call and not target:
             target = next((entry.role for entry in session.assignments
@@ -584,24 +614,29 @@ class Hooks:
             return {}
         if effect == ToolEffect.CONTROL:
             return {}
-        if effect == ToolEffect.READ and (tool != "Bash" or session.skip):
+        if effect == ToolEffect.READ and (tool != "Bash" or session.skip and not operation):
             return {}
         if pre:
             if session.used(key):
                 return deny("Операция уже зарегистрирована.")
             if effect == ToolEffect.MAY_WRITE and self.hook.requires_client(event["cwd"], tool, args):
                 return deny("Открой подключённый проект через timmy-gate client.")
-            session.start_operation(key, owner)
+            inspection = ""
+            if (session.skip and parent and call and tool == "Bash" and effect == ToolEffect.MAY_WRITE
+                    and digest(event["cwd"]) == session.prompt_cwd):
+                inspection = inspection_version(event)
+            session.start_operation(key, owner, inspection=inspection)
+            if parent and session.rejected_rounds:
+                session.fix.observe(event, tool, call)
+            if inspection:
+                return {}
         elif not operation:
             self.command_result(event, tool, key, owner, actor, polled)
-        if parent and session.rejected_rounds:
-            if version := session.fix.observe(event, tool, call):
-                session.correction(version)
         session.revoke()
         if session.skip:
             session.skip = False
             if not agent and not role:
-                return context(event["hook_event_name"], REMINDER)
+                return context(event["hook_event_name"], followup(session.phase, session.rejected_rounds))
         return {}
 
     def worker_response(self, event, owner, call, target):
@@ -810,9 +845,11 @@ class Hooks:
         if gate and gate.loss_reason:
             session.fail(gate.loss_reason)
             return StopDecision()
+        first, _, body = message.partition("\n")
+        if first.strip() in {"[spec]", "[code]"}:
+            session.requested = True
         if session.question:
             return StopDecision()
-        first, _, body = message.partition("\n")
         if session.rejected_rounds >= 2 and not session.busy and first.strip() == "DISPUTED" and body.strip():
             session.disputed = True
             return StopDecision()
@@ -843,7 +880,7 @@ class Hooks:
         if session.skip and not session.requested:
             reason = problem or "Дождись завершения исполнителей."
         else:
-            reason = FOLLOWUP[session.phase] + (" " + problem if problem else "")
+            reason = followup(session.phase, session.rejected_rounds) + (" " + problem if problem else "")
         return self.reminder(reason, problem)
 
     def reminder(self, reason, problem="", *, stale=False):

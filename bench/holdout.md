@@ -79,7 +79,7 @@ python3 -I -B bench/holdout.py score "$run_dir"/review-without-skill.json
 
 ```sh
 run_dir=$(mktemp -d)
-python3 -I -B bench/run_holdout.py "$run_dir/run" \
+python3 -I -B bench/run_holdout.py --quality-gate off "$run_dir/run" \
   --model "$model" --workers 4 --cases bench/holdout_hard_cases.json
 ```
 

@@ -416,6 +416,8 @@ def execute(args):
 
 
 def main(argv=None):
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--v2-profile', type=Path, required=True)
@@ -424,7 +426,9 @@ def main(argv=None):
     parser.add_argument('--max-weekly-used', type=int, default=88)
 
     parser.add_argument('--observe-history', action='store_true', help='Record proposed interstage repair acceptance without changing the historical output')
+    quality_gate.add_option(parser)
     args = parser.parse_args(argv)
+    quality_gate.start(args)
     if args.jobs < 1 or args.container_jobs < 1 or not 1 <= args.max_weekly_used <= 100:
         parser.error('Jobs must be positive and quota threshold must be 1..100')
     args.output = d.private_output(args.output)

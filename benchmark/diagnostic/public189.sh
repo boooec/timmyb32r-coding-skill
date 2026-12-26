@@ -2,6 +2,7 @@
 # Run from a fresh checkout. The result directory belongs to the caller.
 set -eu
 cd "$(dirname "$0")"
+printf 'Quality Gate: diagnostic\n' >&2
 report=
 for option in "$@"; do
     case "$option" in
@@ -36,5 +37,7 @@ docker build -f Dockerfile --target full -t timmy-scb-diagnostic:20261217 .
 docker build -f Dockerfile --target dynamic -t timmy-scb-dynamic:20261217 .
 python3 -B gate_replay.py --register-public --plan "$work/plan.json" --jobs 4
 python3 -B gate_replay.py --plan "$work/plan.json" --output "$work/results" --capture-only
-python3 -B public189.py --summarize "$work/results" ${report:+"$report"}
-python3 -B public189.py --jobs 4 --compare-groups
+if [ -n "$report" ]; then
+    python3 -B public189.py --summarize "$work/results" "$report"
+fi
+python3 -B public189.py --capture "$work/results" --jobs 4 --compare-groups

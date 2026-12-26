@@ -6,7 +6,7 @@ from hashlib import sha256
 from html import escape
 
 SUITES = {
-    "synthetic": ("Practice", "Практика", "en"),
+    "synthetic": ("Synthetic case", "Синтетический пример", "en"),
     "history": ("Adapted case", "Из практики автора", "en"),
     "regressions": ("Additional regression", "Дополнительная регрессия", "en"),
     "repair": ("Code repair", "Исправление кода", "ru"),

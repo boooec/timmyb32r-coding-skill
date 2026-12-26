@@ -19,7 +19,7 @@ Use a frozen profile receipt containing the full Index. The Docker image must al
 export TIMMY_HARD_IMAGE=python:3.12.13
 export TIMMY_MODEL=gpt-6.2-sol
 export TIMMY_CLIENT=codex
-python3 -B benchmark/diagnostic_hard_holdout/disclosure_pilot.py \
+python3 -B benchmark/diagnostic_hard_holdout/disclosure_pilot.py --quality-gate off \
   --output "$HOME/disclosure-pilot" --profile "$PROFILE_RECEIPT" \
   --jobs 24 --container-jobs 4 --max-weekly-used 88
 ```
@@ -32,7 +32,7 @@ contract. If the winner is already a control, the next ranked arm fills the thir
 slot. The pilot rank remains fixed regardless of the confirmation score.
 
 ```sh
-python3 -B benchmark/diagnostic_hard_holdout/disclosure_confirm.py \
+python3 -B benchmark/diagnostic_hard_holdout/disclosure_confirm.py --quality-gate off \
   --pilot-output "$HOME/disclosure-pilot" --output "$HOME/disclosure-confirmation" \
   --max-weekly-used 88
 ```

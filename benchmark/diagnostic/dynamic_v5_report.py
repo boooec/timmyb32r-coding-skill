@@ -293,7 +293,12 @@ def main():
         parser.add_argument(f"--{name}", type=Path)
     parser.add_argument("--original-training", action="store_true")
     parser.add_argument("--jobs", type=int, default=4)
+    import quality_gate
+
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    if args.original_training:
+        quality_gate.start(args)
     if args.jobs < 1:
         parser.error("jobs must be positive")
     root = d.private_output(args.output)

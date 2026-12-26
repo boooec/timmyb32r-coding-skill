@@ -162,13 +162,17 @@ def summarize(cohort, results):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--jobs', type=int, default=24)
     parser.add_argument('--container-jobs', type=int, default=4)
     parser.add_argument('--max-weekly-used', type=int, default=88)
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     source, output = args.source.resolve(), args.output.resolve()
     if args.jobs not in range(1,25) or args.container_jobs not in range(1,5):
         parser.error('Jobs must be 1..24 and container jobs 1..4')

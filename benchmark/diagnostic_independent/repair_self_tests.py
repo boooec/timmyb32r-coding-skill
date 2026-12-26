@@ -128,6 +128,8 @@ def read_snapshots(source, tasks, profiles, label, manifest_sha):
 
 
 def main():
+    import quality_gate
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--tasks", type=Path, required=True)
@@ -136,7 +138,9 @@ def main():
     parser.add_argument("--docker-dir", type=Path, required=True)
     parser.add_argument("--candidate", choices=["first", "final"], default="first")
     parser.add_argument("--judge", action="store_true")
+    quality_gate.add_option(parser)
     args = parser.parse_args()
+    quality_gate.start(args)
     source = args.source.resolve()
     output = args.output.resolve()
     if output == source or output.is_relative_to(source):

@@ -92,16 +92,26 @@ class RequestTests(unittest.TestCase):
 
     def test_progress_during_marked_retry_requires_started_identity_but_not_its_vote(self):
         role = test_hooks.ROLES[0]
-        self.hooks.failed_launch(role, INITIAL)
-        agent = self.hooks.new_agent(role)
-        marker = self.hooks.retry(role, INITIAL, origin=agent)
-        self.hooks.send("SubagentStart", **agent)
-        self.submit("Сколько осталось?")
-        self.assertEqual(self.hooks.send("Stop", last_assistant_message="Жду ревью."), {})
-        self.assertEqual(self.status()["initial"], 0)
-        self.hooks.finish("CHANGES\n" + marker, **agent)
-        self.assertEqual(self.status()["rejected_rounds"], 1)
-        self.assertEqual(self.status()["initial"], 0)
+        for identified in (False, True):
+            for start_first in (False, True):
+                with self.subTest(identified=identified, start_first=start_first):
+                    self.hooks.root["session_id"] = f"retry-{identified}-{start_first}"
+                    self.submit("Проверить правку")
+                    self.hooks.failed_launch(role, INITIAL)
+                    agent = self.hooks.new_agent(role)
+                    marker = self.hooks.retry_marker(role, INITIAL)
+                    call = self.hooks.pending_launch(role, INITIAL, identified=identified, marker=marker)
+                    if start_first:
+                        self.hooks.send("SubagentStart", **agent)
+                    self.hooks.send("PostToolUse", **call, tool_response=agent)
+                    if not start_first:
+                        self.hooks.send("SubagentStart", **agent)
+                    self.submit("Сколько осталось?")
+                    self.assertEqual(self.hooks.send("Stop", last_assistant_message="Жду ревью."), {})
+                    self.assertEqual(self.status()["initial"], 0)
+                    self.hooks.finish("CHANGES\n" + marker, **agent)
+                    self.assertEqual(self.status()["rejected_rounds"], 1)
+                    self.assertEqual(self.status()["initial"], 0)
 
     def test_unstarted_retry_cannot_be_treated_as_a_known_reader(self):
         role = test_hooks.ROLES[0]

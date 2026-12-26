@@ -181,7 +181,9 @@ class Assignment:
     def known_reader(self):
         # A marked retry may have a confirmed launch and start before the
         # verdict binds the participant. Only the verdict can count as a vote.
-        agent = self.expected if self.call else self.child
+        agent = self.expected
+        if not agent and not self.call:
+            agent = self.child
         actor = self.candidates.get(agent)
         return bool(actor and actor.started and (not self.child or self.child == agent))
 

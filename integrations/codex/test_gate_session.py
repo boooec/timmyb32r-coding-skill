@@ -1,7 +1,10 @@
 """Replay reorderings at the same boundary used by the installed hook."""
 
+import json
+import sqlite3
 from itertools import permutations, product
 import unittest
+from unittest.mock import patch
 
 import test_hooks
 from review_hook import digest, review_status
@@ -803,6 +806,41 @@ class ManagedParticipantTests(unittest.TestCase):
                 self.assertEqual(status["initial"], 0)
                 self.assertEqual(trace.write(), {})
 
+    def test_interrupted_ordinary_launch_can_finish_from_its_index_in_a_managed_request(self):
+        trace = self.trace
+        db = sqlite3.connect(trace.directory / "thread_history_1.sqlite")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE thread_items(thread_id, turn_id, item_id, item_type, item_json)")
+        for role, late in product((*test_hooks.ROLES, "worker"), (False, True)):
+            with self.subTest(role=role, late=late), patch.dict("os.environ", CODEX_HOME=str(trace.directory)):
+                thread = f"{role}-{late}"
+                trace.event.update(session_id=thread, turn_id="first")
+                trace.send("UserPromptSubmit", cwd=str(trace.root.parent), prompt="review")
+                launch = trace.pending_launch(role, INITIAL, identified=True)
+                child = dict(agent_type=role, agent_id="first-child", turn_id="work")
+                reply = dict(turn_id="first", tool_response={"task_name": launch["tool_input"]["task_name"]})
+                if not late:
+                    trace.send("PostToolUse", **launch, **reply)
+                trace.send("Interrupt")
+                trace.event["turn_id"] = "next"
+                trace.run_id = trace.submit()
+                self.bind_client()
+                trace.send("SubagentStart", **child)
+                if late:
+                    trace.send("PostToolUse", **launch, **reply)
+                trace.finish(child)
+                call = launch["tool_use_id"]
+                item = dict(type="subAgentActivity", kind="started", id=call, agentThreadId=child["agent_id"])
+                for turn in ("next", "first"):
+                    with db:
+                        db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",
+                                   (thread, turn, call, item["type"], json.dumps(item)))
+                    trace.send("PreToolUse", tool_name="read_file")
+                    status = review_status(trace.directory, self.key)
+                    self.assertEqual(status["busy"], turn != "first", status["reason"])
+                    self.assertEqual((status["initial"], status["final"]), (0, 0))
+                trace.pending_launch(role, INITIAL, identified=True)
+
     def confirm_interrupted_stop(self, role, verdict, *, interrupt_first=False, confirm_first=False, launch_first=True):
         trace = self.trace
         if role in test_hooks.ROLES:
@@ -892,6 +930,19 @@ class ProjectOperationTests(unittest.TestCase):
         trace.send("Interrupt")
         trace.event["turn_id"] += "x"
         trace.run_id = trace.submit()
+
+    def test_unbound_project_review_never_uses_ordinary_history(self):
+        trace = self.trace
+        call = trace.pending_launch(REVIEWER, INITIAL, identified=True)
+        child = dict(agent_type=REVIEWER, agent_id="reviewer", turn_id="work")
+        trace.send("SubagentStart", **child)
+        trace.send("PostToolUse", **call, tool_response={"task_name": call["tool_input"]["task_name"]})
+        trace.finish(child)
+        with patch("review_hook.started_agents", side_effect=AssertionError):
+            trace.send("PreToolUse", tool_name="read_file")
+        status = review_status(trace.directory, digest(trace.event["session_id"]))
+        self.assertTrue(status["busy"])
+        self.assertEqual(status["initial"], 0)
 
     def test_completed_permission_survives_interruption_with_the_same_parent_turn(self):
         trace = self.trace

@@ -124,7 +124,7 @@ class Hooks:
     def resolve_launches(self, event):
         """Codex can publish the launch after PostToolUse. Recheck at parent boundaries."""
         session = self.session
-        if (session.gate or session.closed or session.disputed or event.get("agent_id")
+        if (session.closed or session.disputed or event.get("agent_id")
                 or event.get("agent_type") or _hashed(event.get("turn_id")) != session.turn):
             return
         pending = session.unresolved_launches()

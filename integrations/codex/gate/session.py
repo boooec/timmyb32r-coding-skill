@@ -433,7 +433,7 @@ class ReviewSession:
             self.deliveries[fingerprint] = "ambiguous" if fingerprint in self.deliveries else "launch"
         entry = Assignment(role, phase, self.turn, now + REVIEW_SECONDS, pair_id, call=call,
                            fingerprint=fingerprint, ticket=ticket)
-        if self.gate and self.gate.client:
+        if self.gate:
             entry.client = self.gate.client
             entry.root = self.gate.root
         self.assignments.append(entry)
@@ -474,12 +474,13 @@ class ReviewSession:
                 return
             if entry.cancelled and not was_cancelled:
                 self.cancel(entry)
-        elif name_only and call and not entry.client:
+        elif name_only and call:
             entry.name_only = True
         return True
 
     def unresolved_launches(self):
-        reviewers = [a for a in self.assignments if a.name_only and not (a.expected or a.failed or a.client)]
+        """Only ordinary launches can use the index, even after switching projects."""
+        reviewers = [a for a in self.assignments if a.name_only and not (a.expected or a.failed or a.root)]
         workers = [w for w in self.workers.launches
                    if w.receipt == "ACCEPTED" and not (w.agent or w.run)]
         # A reminder can change self.turn while the original receipt is still in flight.

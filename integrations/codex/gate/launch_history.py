@@ -1,6 +1,7 @@
-"""Ordinary Codex: resolve a name-only spawn receipt from the typed local event index."""
+"""Ordinary Codex: match local launch evidence to outstanding calls."""
 
 import os
+import re
 import sqlite3
 import stat
 from contextlib import closing
@@ -10,17 +11,39 @@ from .contracts import decode
 from .session import digest
 
 
+_ROOT_AGENT = "/root"
+
+
+def _database(name):
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    if not home.is_absolute():
+        raise ValueError("CODEX_HOME must be absolute")
+    path = home / name
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError("Untrusted Codex database")
+    return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1))
+
+
+def task_name_used(thread, name):
+    """Refuse a known root path before reserving a role. History never authorizes a launch."""
+    if not isinstance(name, str) or not name:
+        return False
+    try:
+        with _database("thread_history_1.sqlite") as db:
+            return db.execute(
+                "SELECT 1 FROM thread_items WHERE thread_id=? AND item_type='subAgentActivity' "
+                "AND json_extract(item_json, '$.type')=item_type AND json_extract(item_json, '$.id')=item_id "
+                "AND json_extract(item_json, '$.kind')='started' AND json_extract(item_json, '$.agentPath')=? "
+                "LIMIT 1", (thread, f"{_ROOT_AGENT}/{name}")).fetchone() is not None
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+
+
 def started_agents(thread, pending):
     """Fetch payloads only for the exact parent turns and calls still awaiting an ID."""
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    path = home / "thread_history_1.sqlite"
-    if not home.is_absolute():
-        return {}
     try:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-            return {}
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+        with _database("thread_history_1.sqlite") as db:
             db.create_function("awaited", 2, lambda turn, call: (digest(turn), digest(call)) in pending)
             rows = db.execute(
                 "SELECT turn_id, item_id, item_json FROM thread_items "
@@ -40,3 +63,38 @@ def started_agents(thread, pending):
     except (OSError, sqlite3.Error, TypeError, ValueError, AttributeError, RecursionError):
         # A missing, locked or incompatible projection supplies no confirmation.
         return {}
+
+
+def spawn_refused(message):
+    """Recognize refusals before creation. Timeouts and unknown dispatch errors are inconclusive."""
+    return isinstance(message, str) and (
+        message == "collab spawn failed: agent thread limit reached"
+        or re.fullmatch(rf"agent path `{_ROOT_AGENT}/[\w-]+` already exists", message) is not None
+    )
+
+
+# Desktop may omit PostToolUse when dispatch itself rejects the call.
+_DISPATCH = re.compile(
+    r' tool_name=collaborationspawn_agent thread\.id=(?P<thread>[\w-]+)'
+    r' conversation\.id=(?P=thread) turn\.id=(?P<turn>[\w-]+) turn_id=(?P=turn)'
+    r' tool_source="direct" call_id="(?P<call>[\w-]+)" codex\.tool\.phase="dispatch" aborted=false\Z'
+)
+
+
+def rejected_spawns(thread, pending):
+    """Only a positive refusal for the original parent turn and call can release a reservation."""
+    try:
+        with _database("logs_2.sqlite") as db:
+            rows = db.execute(
+                "SELECT feedback_log_body FROM logs WHERE thread_id=? AND level='ERROR' "
+                "AND target='codex_core::tools::router' AND feedback_log_body LIKE '%tool_name=collaborationspawn_agent %'",
+                (thread,))
+            rejected = set()
+            for body, in rows:
+                dispatch, _, message = body.partition("}:dispatch_tool_call_with_state: error=")
+                match = _DISPATCH.search(dispatch)
+                if match and match["thread"] == thread and spawn_refused(message):
+                    rejected.add((digest(match["turn"]), digest(match["call"])))
+            return rejected.intersection(pending)
+    except (OSError, sqlite3.Error, TypeError, ValueError, AttributeError):
+        return set()

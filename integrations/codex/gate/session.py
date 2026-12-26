@@ -219,9 +219,8 @@ class ReviewSession:
         if self.gate:
             retired.update(self.gate.tester_seen)
         offers = {role: "" for role in self.retry_offers}
-        self.workers.reset()
+        issued = self.workers.reset()
         operations = {key: item for key, item in self.operations.items() if item.phase != "FINISHED"}
-        issued = [item.call for item in self.workers.launches if item.call]
         confirmations = {
             agent: stops for agent, stops in self.pending.items()
             if agent and (agent in self.workers.agents or any(a.knows(agent) for a in pending))
@@ -296,10 +295,10 @@ class ReviewSession:
             for item in self.operations.values():
                 item.finish_process(polled)
 
-    def launch_worker(self, role, owner, call, turn):
+    def launch_worker(self, role, owner, call, turn, *, reply_key=""):
         if call:
             self.issued.append(call)
-        self.workers.reserve(role, owner, call, turn, self.gate)
+        self.workers.reserve(role, owner, call, turn, self.gate, reply_key)
         self.revoke()
 
     def worker_event(self, role, agent, turn, start):
@@ -477,6 +476,19 @@ class ReviewSession:
         elif name_only and call:
             entry.name_only = True
         return True
+
+    def unanswered_spawns(self):
+        """A missing receipt is not a failure. Never replace a started or managed agent from a log."""
+        reviewers = [a for a in self.assignments if not a.root and a.running and not (
+            a.name_only or a.identities or a.candidates)]
+        workers = [w for w in self.workers.launches if not w.run and w.receipt == "PENDING"]
+        return {(a.parent, a.call): a for a in reviewers + workers if a.parent and a.call}
+
+    def reject_spawn(self, launch):
+        if isinstance(launch, Assignment):
+            self.response(launch.call, launch.parent, launch.role, "", failed=True)
+        elif self.workers.reject(launch):
+            self.revoke()
 
     def unresolved_launches(self):
         """Only ordinary launches can use the index, even after switching projects."""

@@ -1,5 +1,6 @@
 """Worker launches, client confirmations and observed turns can arrive in any order."""
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
 
 
@@ -8,8 +9,13 @@ class Launch:
     role: str
     owner: str
     call: str
+    released: bool = False
     agent: str = ""
     receipt: str = "PENDING"
+    reply_key: str = ""
+    refusal_delivery: list[str] = field(default_factory=list)
+    # Number of refusals already seen for these arguments when this launch was admitted.
+    refusal_limit: int = 0
     parent: str = ""
     run: str = ""
     client: str = ""
@@ -22,6 +28,17 @@ class Launch:
     @property
     def rejected(self):
         return self.receipt in ("CONFLICT", "FAILED")
+
+    @property
+    def awaiting_receipt(self):
+        # An inferred refusal has no call ID. A later identity takes precedence.
+        return self.receipt == "PENDING" or (not self.call and not self.run and self.receipt == "FAILED")
+
+    def new_refusal_delivery(self, delivery):
+        return bool(delivery and self.reply_key and self.receipt == "FAILED" and delivery not in self.refusal_delivery)
+
+    def reject(self):
+        self.receipt = "CONFLICT" if self.agent or self.expected else "FAILED"
 
     def phase(self, worker):
         if self.rejected:
@@ -97,11 +114,14 @@ class Worker:
 class Workers:
     launches: list[Launch] = field(default_factory=list)
     agents: dict[str, Worker] = field(default_factory=dict)
+    refusals: dict[str, list[str]] = field(default_factory=dict)
 
     @classmethod
     def load(cls, data):
-        return cls([Launch(**item) for item in data["launches"]],
-                   {agent: Worker(**item) for agent, item in data["agents"].items()})
+        state = cls(**data)
+        state.launches = [Launch(**item) for item in data["launches"]]
+        state.agents = {agent: Worker(**item) for agent, item in data["agents"].items()}
+        return state
 
     def _bindings(self):
         """Keep exact evidence. Recompute anonymous matches instead of persisting a guess.
@@ -137,18 +157,25 @@ class Workers:
             return "SubagentStop исполнителя"
         return ""
 
-    def reserve(self, role, owner, call, parent, gate):
-        self.launches.append(Launch(role, owner, call, parent=parent, run=gate.run if gate else "",
+    def reserve(self, role, owner, call, parent, gate, reply_key):
+        # A reply without a call ID can arrive before any anonymous retry.
+        limit = 0 if gate else len(self.refusals.setdefault(reply_key or owner, []))
+        self.launches.append(Launch(role, owner, call, parent=parent, reply_key=reply_key,
+                                    refusal_limit=limit, run=gate.run if gate else "",
                                     client=gate.client if gate else "", root=gate.root if gate and gate.client else ""))
 
     def reset(self):
-        # A call id is local to the parent request. A worker can outlive it.
+        # Release the ID for the next request, but retain the original turn
+        # and call so late evidence can still correct a past refusal.
         for _, launch, agent in self._bindings():
             if launch.phase(self.agents.get(agent)) in ("FAILED", "CLOSED", "FINISHED"):
-                launch.call = ""
+                launch.released = True
+        return [item.call for item in self.launches if item.call and not item.released]
 
-    def by_call(self, call):
-        return next((item for item in self.launches if call and item.call == call), None)
+    def by_call(self, call, *, parent=""):
+        """Only an exact parent turn may address a released call."""
+        return next((item for item in self.launches if call and item.call == call
+                     and (item.parent == parent if parent else not item.released)), None)
 
     def closed_before_start(self, call, agent):
         launch = self.by_call(call)
@@ -232,9 +259,72 @@ class Workers:
             launch.agent = agent
         return True
 
-    def response(self, launch, role, owner, call, agent, origin, failed):
+    def _settle_refusals(self, key):
+        """Recompute anonymous failures from the available evidence, including late IDs.
+
+        A call with an ID can account for an unbound reply. Reserve its
+        earliest possible delivery so later requests keep their options.
+        Then match anonymous launches newest first, just as for starts.
+        """
+        receipts = self.refusals.get(key)
+        if not receipts:
+            return False
+        named = [item for item in self.launches if item.reply_key == key and item.receipt in ("PENDING", "FAILED")]
+        free = self._unbound_refusals(named, receipts)
+        for item in named:
+            if not item.refusal_delivery:
+                first = bisect_left(free, item.refusal_limit)
+                if first < len(free):
+                    free.pop(first)
+        # A remaining reply without IDs may be a copy of the first free
+        # delivery. Treat them as one, retaining the earlier admission bound.
+        if len(free) > 1 and not receipts[free[0]]:
+            free.pop(1)
+        reopened = False
+        for item in reversed(self.launches):
+            if item.owner != key or item.call or item.run or not item.awaiting_receipt:
+                continue
+            if free and item.refusal_limit <= free[-1]:
+                free.pop()
+                item.reject()
+            else:
+                reopened |= item.rejected
+                item.receipt = "PENDING"
+        return reopened
+
+    @staticmethod
+    def _unbound_refusals(named, receipts):
+        known = {delivery for item in named for delivery in item.refusal_delivery}
+        free = [i for i, delivery in enumerate(receipts) if delivery and delivery not in known]
+        # An initial reply without either ID can stand alone or cover a
+        # confirmed refusal missing its delivery ID. Only calls already
+        # admitted at that point can later identify it as a replay.
+        if not receipts[0]:
+            initial = [item for item in named if item.refusal_limit == 0]
+            if not any(item.refusal_delivery for item in initial):
+                free.insert(0, 0)
+        return free
+
+    def reject(self, launch, delivery=""):
+        launch.reject()
+        if delivery and launch.reply_key:
+            launch.refusal_delivery.append(delivery)
+        return self._settle_refusals(launch.reply_key) or launch.receipt == "CONFLICT"
+
+    def tracks_replies(self, key):
+        return key in self.refusals
+
+    def unbound_refusal(self, owner, delivery):
+        receipts = self.refusals[owner]
+        if not receipts or delivery and delivery not in receipts:
+            receipts.append(delivery)
+        return self._settle_refusals(owner)
+
+    def response(self, launch, role, owner, call, agent, origin, failed, delivery):
         """Return whether the receipt reveals new or contradictory work."""
-        if launch and launch.receipt != "PENDING":
+        if launch and not launch.awaiting_receipt:
+            if failed and launch.new_refusal_delivery(delivery):
+                return self.reject(launch, delivery)
             return False
         unexpected = launch is None
         if unexpected:
@@ -244,8 +334,7 @@ class Workers:
             launch = Launch(role, owner, call)
             self.launches.append(launch)
         if failed:
-            launch.receipt = "CONFLICT" if launch.agent or launch.expected else "FAILED"
-            return launch.receipt == "CONFLICT"
+            return self.reject(launch, delivery)
         if agent:
             if not self._can_bind(launch, agent, unexpected=unexpected):
                 launch.receipt = "CONFLICT"
@@ -260,11 +349,13 @@ class Workers:
         # A receipt with neither a call nor an agent cannot bind anyone.
         if call or agent:
             launch.receipt = "ACCEPTED"
+            if self._settle_refusals(launch.reply_key or launch.owner):
+                return True
         return unexpected or bool(agent and not self.agents[agent].started)
 
-    def reservation(self, owner, call, agent):
+    def reservation(self, owner, call, agent, parent):
         if call:
-            return self.by_call(call)
+            return self.by_call(call, parent=parent) or self.by_call(call)
         # Prefer the newest compatible request. Earlier starts may have
         # only one eligible slot. An exact repeat always keeps its own slot.
         limit = self._launch_limit(agent)
@@ -274,7 +365,7 @@ class Workers:
                 continue
             if agent and item.agent == agent:
                 return item
-            if item.receipt == "PENDING" and index < limit:
+            if item.awaiting_receipt and index < limit:
                 pending = item
         return pending
 

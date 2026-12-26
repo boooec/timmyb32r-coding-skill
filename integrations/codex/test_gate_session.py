@@ -779,6 +779,42 @@ class ManagedParticipantTests(unittest.TestCase):
                             marker=stop["systemMessage"].split()[1])
                 self.assertFalse(review_status(trace.directory, self.key)["reason"])
 
+    def test_interrupted_ordinary_reviewer_refusal_without_arguments(self):
+        trace = self.trace
+        trace.event.update(session_id="previous-review", turn_id="first")
+        trace.send("UserPromptSubmit", cwd=str(trace.root.parent), prompt="review")
+        call = trace.pending_launch(REVIEWER, INITIAL, identified=True)
+        key = digest(trace.event["session_id"])
+        self.assertTrue(review_status(trace.directory, key)["busy"])
+        with patch("review_hook.rejected_spawns", side_effect=lambda thread, pending: set(pending), create=True):
+            trace.send("PreToolUse", tool_name="read_file")
+        self.assertFalse(review_status(trace.directory, key)["busy"])
+        trace.send("Interrupt")
+        trace.event["turn_id"] = "next"
+        trace.run_id = trace.submit()
+        self.bind_client()
+        trace.send("PostToolUse", tool_name="spawn_agent", tool_use_id=call["tool_use_id"],
+                   turn_id="first", tool_response={"success": False})
+        self.assertEqual(trace.write(), {})
+        trace.write("PostToolUse")
+
+    def test_interrupted_ordinary_worker_refusal_replay(self):
+        for delivery in ({}, {"hook_run_id": "retry"}):
+            with self.subTest(delivery=delivery):
+                trace = self.trace
+                trace.event.update(session_id="ordinary-" + str(len(delivery)), turn_id="first")
+                trace.send("UserPromptSubmit", cwd=str(trace.root.parent), prompt="review")
+                call = trace.pending_launch("worker", INITIAL)
+                refusal = dict(call, turn_id="first", tool_response={"success": False})
+                trace.send("PostToolUse", **refusal)
+                trace.send("Interrupt")
+                trace.event["turn_id"] = "next"
+                trace.run_id = trace.submit()
+                self.bind_client()
+                trace.send("PostToolUse", **refusal, **delivery)
+                self.assertEqual(trace.write(), {})
+                trace.write("PostToolUse")
+
     def test_interrupted_ordinary_role_keeps_its_protocol_in_a_managed_request(self):
         orders = (("receipt", "start", "interrupt"), ("interrupt", "receipt", "start"), ("interrupt", "start", "receipt"))
         for role, order in product((*test_hooks.ROLES, "worker"), orders):
@@ -934,6 +970,8 @@ class ProjectOperationTests(unittest.TestCase):
     def test_unbound_project_review_never_uses_ordinary_history(self):
         trace = self.trace
         call = trace.pending_launch(REVIEWER, INITIAL, identified=True)
+        with patch("review_hook.rejected_spawns", side_effect=AssertionError):
+            trace.send("PreToolUse", tool_name="read_file")
         child = dict(agent_type=REVIEWER, agent_id="reviewer", turn_id="work")
         trace.send("SubagentStart", **child)
         trace.send("PostToolUse", **call, tool_response={"task_name": call["tool_input"]["task_name"]})

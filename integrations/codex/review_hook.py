@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gate import contracts
 from gate.hook import CLIENT_ERROR, Hook, TESTER, tool_failed
-from gate.launch_history import started_agents
+from gate.launch_history import rejected_spawns, spawn_refused, started_agents, task_name_used
 from gate.messages import (CHECK_INSTRUCTIONS, FOLLOWUP, REMINDER, ROLE_INSTRUCTIONS, START, TASK_PREFIX,
                            assignment_marker, context, deny, matches_phase, retry_marker)
 from gate.persistence import review_status, update_session
@@ -35,6 +35,19 @@ def _result(value):
         except (ValueError, RecursionError):
             return {}
     return value if isinstance(value, dict) else {}
+
+
+def _spawn_failed(raw, result):
+    return tool_failed(raw) or tool_failed(result) or spawn_refused(raw)
+
+
+def _spawn_fingerprint(event, tool):
+    return contracts.digest([event.get("turn_id"), tool, event.get("agent_id") or None,
+                             event.get("agent_type") or None, event.get("tool_input") or {}])
+
+
+def _dispatch_key(turn, call):
+    return contracts.digest(["dispatch refusal", turn, call])
 
 
 def _in_progress(result):
@@ -127,11 +140,18 @@ class Hooks:
         if (session.closed or session.disputed or event.get("agent_id")
                 or event.get("agent_type") or _hashed(event.get("turn_id")) != session.turn):
             return
+        thread = event["session_id"]
+        unanswered = session.unanswered_spawns() if event["hook_event_name"] != "PostToolUse" else {}
         pending = session.unresolved_launches()
-        if not pending:
+        if not (unanswered or pending):
             return
-        for key, agent in started_agents(event["session_id"], pending).items():
-            session.resolve_launch(pending[key], agent)
+        if unanswered:
+            for key in rejected_spawns(thread, unanswered):
+                session.deliveries[_dispatch_key(*key)] = "refused"
+                session.reject_spawn(unanswered[key])
+        if pending:
+            for key, agent in started_agents(thread, pending).items():
+                session.resolve_launch(pending[key], agent)
         session.settle()
 
     def submit(self, event):
@@ -307,14 +327,39 @@ class Hooks:
             return "delivery/" + digest(event["hook_run_id"])
         return call
 
+    def _repeated_spawn(self, event, tool):
+        raw = event.get("tool_response")
+        result = _result(raw)
+        failed = _spawn_failed(raw, result)
+        accepted = result.get("agent_id") or (not failed and result.get("task_name"))
+        call = _hashed(event.get("tool_use_id"))
+        parent = _hashed(event.get("turn_id"))
+        if call and _dispatch_key(parent, call) in self.session.deliveries:
+            if accepted:
+                self.session.fail("Противоречивый результат запуска.")
+                return True
+            # A retired reviewer needs no second failure. A worker can still
+            # supply an ID linking this refusal to another delivery.
+            if not self.session.workers.by_call(call, parent=parent):
+                return True
+        if not failed:
+            return False
+        if not event.get("tool_use_id") and not event.get("tool_input"):
+            # There is no evidence linking this failure to any particular launch.
+            return True
+        fingerprint = _spawn_fingerprint(event, tool)
+        # Use the launch's original protocol even if a different project is active now.
+        if self.session.workers.tracks_replies(fingerprint):
+            return False
+        return self._repeat_effect(event, ["refusal", fingerprint])
+
     def _delivery(self, event):
         post_tool = tool_name(event["tool_name"]) if event["hook_event_name"] == "PostToolUse" else ""
         raw = event.get("tool_response")
-        if post_tool in ("spawn_agent", "Agent") and (tool_failed(raw) or tool_failed(_result(raw))):
-            refusal = ["refusal", post_tool, event.get("agent_id"), event.get("agent_type"), event.get("tool_input")]
-            if self._repeat_effect(event, refusal):
-                return "", "", True
-        identifier = event.get("hook_run_id")
+        if post_tool in ("spawn_agent", "Agent") and self._repeated_spawn(event, post_tool):
+            return "", "", True
+        delivery = event.get("hook_run_id")
+        identifier = delivery
         if event["hook_event_name"] in ("PreToolUse", "PostToolUse") and event.get("tool_use_id"):
             identifier = ["tool_use_id", event["tool_use_id"]]
             event = {k: v for k, v in event.items() if k != "hook_run_id"}
@@ -341,6 +386,12 @@ class Hooks:
         original = previous["event"] if isinstance(previous, dict) else previous
         if original and original != content:
             self.session.fail("Повтор события с другими данными.")
+        elif original and delivery and post_tool in ("spawn_agent", "Agent"):
+            # An otherwise identical response can now identify a previously unbound refusal.
+            worker = self.session.workers.by_call(_hashed(event.get("tool_use_id")),
+                                                  parent=_hashed(event.get("turn_id")))
+            if worker and worker.new_refusal_delivery(digest(delivery)):
+                return key, content, False
         if self.session.gate and event.get("tool_use_id") and event.get("tool_name"):
             content = dict(event=content, operation=contracts.digest([self.session.gate.run, tool_name(event["tool_name"])]))
         return key, content, bool(previous)
@@ -448,14 +499,18 @@ class Hooks:
         polled = _process(actor, args) if tool == "write_stdin" else ""
         owner = contracts.digest([actor, turn, tool, polled])
         fingerprint = ""
+        if pre and parent and spawn and task_name_used(event["session_id"], args.get("task_name")):
+            return deny("Это имя агента уже занято в беседе. Повтори запуск с новым уникальным task_name.")
+        reply_key = _spawn_fingerprint(event, tool) if spawn else ""
         if spawn and not call:
-            fingerprint = owner = contracts.digest([owner, args])
+            fingerprint = owner = reply_key
         key = self._operation_key(event, call)
         if tool == "close_agent":
             if not role and not agent:
                 return self.cancel(event, pre, owner, call, parent)
             return {}
-        operation = session.operations.get(key)
+        # Spawns have their own receipts. A new turn may have reused this ID for an edit.
+        operation = None if spawn else session.operations.get(key)
         if not pre and operation:
             if operation.phase == "FINISHED":
                 if operation.owner != owner and effect == ToolEffect.MAY_WRITE and not session.closed:
@@ -471,15 +526,16 @@ class Hooks:
                 return {}
         target = args.get("agent_type", "") if spawn else ""
         if not pre and spawn and call and not target:
-            target = next((entry.role for entry in session.assignments if entry.call == call), "")
-        tester = gate and call and call == gate.tester_call
+            target = next((entry.role for entry in session.assignments
+                           if entry.call == call and entry.parent == turn), "")
+        tester = gate and call and call == gate.tester_call and turn == gate.tester_parent
         if not pre and spawn and (tester or target in ROLES):
             if role or agent:
                 return {}
             raw = event.get("tool_response")
             result = _result(raw)
             child = _hashed(result.get("agent_id"))
-            failed = tool_failed(raw) or tool_failed(result)
+            failed = _spawn_failed(raw, result)
             # In a managed session only app-server binds a name to its actual thread.
             if tester:
                 self.hook.tester_launch_result(gate, turn, child, failed=failed)
@@ -524,7 +580,7 @@ class Hooks:
         if spawn:
             if session.used(call):
                 return deny("Запуск уже зарегистрирован.")
-            session.launch_worker(target or "default", owner, call, turn)
+            session.launch_worker(target or "default", owner, call, turn, reply_key=reply_key if call else "")
             return {}
         if effect == ToolEffect.CONTROL:
             return {}
@@ -555,7 +611,13 @@ class Hooks:
         raw = event.get("tool_response")
         result = _result(raw)
         agent = _hashed(result.get("agent_id"))
-        launch = session.workers.reservation(owner, call, agent)
+        failed = _spawn_failed(raw, result)
+        delivery = _hashed(event.get("hook_run_id"))
+        if failed and not call and session.workers.tracks_replies(owner):
+            if session.workers.unbound_refusal(owner, delivery):
+                session.revoke()
+            return True
+        launch = session.workers.reservation(owner, call, agent, _hashed(event.get("turn_id")))
         if launch:
             if owner != launch.owner or target and target != launch.role:
                 return True
@@ -569,11 +631,10 @@ class Hooks:
                 session.revoke()
             return True
         role = target or "default"
-        failed = tool_failed(raw) or tool_failed(result)
-        if session.workers.response(launch, role, owner, call, agent, _hashed(result.get("turn_id")), failed):
+        if session.workers.response(launch, role, owner, call, agent, _hashed(result.get("turn_id")), failed, delivery):
             session.revoke()
         if gate and launch and launch.run == gate.run and not session.closed:
-            self.hook.finish_write(gate, event["tool_name"], raw)
+            self.hook.finish_write(gate, event["tool_name"], raw, failed=failed)
         return True
 
     def unobserved_write(self):

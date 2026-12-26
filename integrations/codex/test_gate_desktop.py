@@ -1,0 +1,489 @@
+"""Exercise rejected Desktop launches through the installed hook's event boundary."""
+
+import json
+import sqlite3
+import unittest
+from itertools import permutations, product
+from unittest.mock import patch
+
+import test_hooks
+from review_hook import digest, review_status
+
+INITIAL, FINAL = "[review]", "[final-review]"
+REVIEWER, ARCHITECT = test_hooks.ROLES
+ROOT_AGENT = "/root"
+
+
+class DesktopLaunchTests(unittest.TestCase):
+    def trace(self, phase=INITIAL):
+        hooks = test_hooks.HookTests()
+        hooks.setUp()
+        self.addCleanup(hooks.doCleanups)
+        self.enterContext(patch.dict("os.environ", CODEX_HOME=str(hooks.directory)))
+        if phase == FINAL:
+            hooks.complete_pair(INITIAL)
+        return hooks
+
+    def reject(self, hooks, call, *, thread=None, turn=None, tool="collaborationspawn_agent",
+               target="codex_core::tools::router", level="ERROR", error=None):
+        # Codex Desktop dispatch errors can skip PostToolUse entirely.
+        thread = thread or hooks.root["session_id"]
+        turn = turn or hooks.root["turn_id"]
+        task = call["tool_input"]["task_name"]
+        error = error or f"agent path `{ROOT_AGENT}/{task}` already exists"
+        body = (
+            f"session_loop{{thread_id={thread}}}:dispatch_tool_call_with_code_mode_result{{"
+            f"otel.name={tool} tool_name={tool} thread.id={thread} conversation.id={thread} "
+            f'turn.id={turn} turn_id={turn} tool_source="direct" call_id="{call["tool_use_id"]}" '
+            f'codex.tool.phase="dispatch" aborted=false}}:dispatch_tool_call_with_state: error={error}'
+        )
+        log = sqlite3.connect(hooks.directory / "logs_2.sqlite")
+        self.addCleanup(log.close)
+        with log:
+            log.execute("CREATE TABLE IF NOT EXISTS logs(thread_id, target, level, feedback_log_body)")
+            log.execute("INSERT INTO logs VALUES (?,?,?,?)", (thread, target, level, body))
+
+    def test_refused_reviewer_can_be_replaced_without_losing_the_peer_or_accepting_a_stale_vote(self):
+        for phase in INITIAL, FINAL:
+            with self.subTest(phase=phase):
+                hooks = self.trace(phase)
+                peer = hooks.new_agent(ARCHITECT)
+                hooks.launch(peer, phase)
+                hooks.finish(**peer)
+                call = hooks.pending_launch(REVIEWER, phase, identified=True)
+                hooks.assert_no_replacement(REVIEWER, phase)
+                self.reject(hooks, call)
+                reviewer = hooks.new_agent(REVIEWER)
+                marker = hooks.retry(REVIEWER, phase, opaque=True, origin=reviewer)
+                self.reject(hooks, call)
+                hooks.assert_no_replacement(REVIEWER, phase)
+                hooks.send("SubagentStart", **reviewer)
+                hooks.finish("PASS", **reviewer)
+                hooks.assert_blocked()
+                hooks.finish("PASS\n" + marker, **reviewer)
+                if phase == INITIAL:
+                    hooks.complete_marked_pair(REVIEWER, FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+                status = review_status(hooks.directory, digest(hooks.root["session_id"]))
+                self.assertEqual((status["initial"], status["final"], status["completion"]), (2, 2, "PASS"))
+
+    def test_refused_worker_does_not_block_replacement_and_review(self):
+        for late_reply in (False, True):
+            with self.subTest(late_reply=late_reply):
+                hooks = self.trace()
+                refused = hooks.pending_launch("explorer", INITIAL, identified=True)
+                self.reject(hooks, refused)
+                replacement = hooks.pending_launch("explorer", INITIAL, identified=True)
+                if late_reply:
+                    # A late refusal can echo the original task name without reporting a new agent.
+                    hooks.send("PostToolUse", **refused,
+                               tool_response={"success": False, "task_name": refused["tool_input"]["task_name"]})
+                worker = hooks.new_agent("explorer")
+                hooks.send("PostToolUse", **replacement, tool_response=worker)
+                hooks.send("SubagentStart", **worker)
+                self.assertIn("SubagentStop", hooks.denied_launch(REVIEWER, INITIAL))
+                hooks.finish(**worker)
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_one_rejection_cannot_release_an_identical_anonymous_worker(self):
+        for log_first, delivery in product((False, True), ({}, {"hook_run_id": "first"})):
+            with self.subTest(log_first=log_first, delivery=delivery):
+                hooks = self.trace()
+                call = hooks.pending_launch("worker", INITIAL, identified=True)
+                anonymous = {key: value for key, value in call.items() if key != "tool_use_id"}
+                self.assertEqual(hooks.send("PreToolUse", **anonymous), {})
+                if log_first:
+                    self.reject(hooks, call)
+                    hooks.send("PreToolUse", tool_name="read_file")
+                for _ in range(2):
+                    hooks.send("PostToolUse", **anonymous, **delivery, tool_response={"success": False})
+                if not log_first:
+                    self.reject(hooks, call)
+                self.assertIn("SubagentStart", hooks.denied_launch(REVIEWER, INITIAL))
+                hooks.send("PostToolUse", **anonymous, tool_response={"success": False}, hook_run_id="other")
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_refusal_without_arguments_still_identifies_its_anonymous_replay(self):
+        hooks = self.trace()
+        launch = hooks.pending_launch("worker", INITIAL, identified=True)
+        other = {key: value for key, value in launch.items() if key != "tool_use_id"}
+        self.assertEqual(hooks.send("PreToolUse", **other), {})
+        self.reject(hooks, launch)
+        hooks.send("PreToolUse", tool_name="read_file")
+        hooks.send("PostToolUse", tool_name="spawn_agent", tool_use_id=launch["tool_use_id"],
+                   tool_response={"success": False})
+        hooks.send("PostToolUse", **other, tool_response={"success": False})
+        self.assertIn("SubagentStart", hooks.denied_launch(REVIEWER, INITIAL))
+        hooks.send("PostToolUse", **other, hook_run_id="other", tool_response={"success": False})
+        hooks.complete_pair(INITIAL)
+        hooks.complete_pair(FINAL)
+        self.assertEqual(hooks.send("Stop"), {})
+
+    def test_confirmed_worker_resolves_the_other_refusal_even_when_its_arguments_are_missing(self):
+        for first, with_args in product(("refusal", "receipt"), (False, True)):
+            with self.subTest(first=first, with_args=with_args):
+                hooks = self.trace()
+                call = hooks.pending_launch("worker", INITIAL, identified=True)
+                anonymous = {key: value for key, value in call.items() if key != "tool_use_id"}
+                self.assertEqual(hooks.send("PreToolUse", **anonymous), {})
+                worker = hooks.new_agent("worker")
+                if not with_args:
+                    del call["tool_input"]
+                for step in (first, "receipt" if first == "refusal" else "refusal"):
+                    if step == "receipt":
+                        hooks.send("PostToolUse", **call, tool_response=worker)
+                        hooks.send("SubagentStart", **worker)
+                        hooks.finish(**worker)
+                    else:
+                        hooks.send("PostToolUse", **anonymous, tool_response={"success": False})
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_only_confirmed_calls_can_exclude_themselves_from_a_shared_refusal(self):
+        for rejected in (None, 0, 1):
+            with self.subTest(rejected=rejected):
+                hooks = self.trace()
+                first = hooks.pending_launch("worker", INITIAL, identified=True)
+                second = dict(first, tool_use_id="second")
+                self.assertEqual(hooks.send("PreToolUse", **second), {})
+                anonymous = {key: value for key, value in first.items() if key != "tool_use_id"}
+                self.assertEqual(hooks.send("PreToolUse", **anonymous), {})
+                hooks.send("PostToolUse", **anonymous, tool_response={"success": False})
+                for index, call in enumerate((first, second)):
+                    if index == rejected:
+                        self.reject(hooks, call)
+                        continue
+                    agent = hooks.new_agent("worker")
+                    hooks.send("PostToolUse", **call, tool_response=agent)
+                    hooks.send("SubagentStart", **agent)
+                    hooks.finish(**agent)
+                if rejected is not None:
+                    self.assertIn("SubagentStart", hooks.denied_launch(REVIEWER, INITIAL))
+                    hooks.send("PostToolUse", **anonymous, hook_run_id="other", tool_response={"success": False})
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_empty_replay_cannot_reject_a_default_worker(self):
+        for first in ("empty", "identified"):
+            with self.subTest(first=first):
+                hooks = self.trace()
+                call = hooks.pending_launch("worker", INITIAL, identified=True)
+                self.assertEqual(hooks.send("PreToolUse", tool_name="spawn_agent", tool_input={}), {})
+                ids = ({}, {"tool_use_id": call["tool_use_id"]})
+                for identity in ids if first == "empty" else reversed(ids):
+                    hooks.send("PostToolUse", tool_name="spawn_agent", tool_response={"success": False}, **identity)
+                self.assertIn("SubagentStart", hooks.denied_launch(REVIEWER, INITIAL))
+                worker = hooks.new_agent("default")
+                hooks.send("SubagentStart", **worker)
+                hooks.finish(**worker)
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_identical_workers_need_distinct_refusals_in_either_order(self):
+        for order, separate in product((False, True), (False, True)):
+            with self.subTest(reverse=order, separate=separate):
+                hooks = self.trace()
+                call = hooks.pending_launch("worker", INITIAL, identified=True)
+                other = {key: value for key, value in call.items() if key != "tool_use_id"}
+                self.assertEqual(hooks.send("PreToolUse", **other), {})
+                replies = (dict(call, hook_run_id="a"), dict(other, hook_run_id="b" if separate else "a"))
+                for reply in reversed(replies) if order else replies:
+                    hooks.send("PostToolUse", **reply, tool_response={"success": False})
+                if not separate:
+                    self.assertIn("SubagentStart", hooks.denied_launch(REVIEWER, INITIAL))
+                    hooks.send("PostToolUse", **other, hook_run_id="b", tool_response={"success": False})
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_partial_replays_never_free_the_last_worker(self):
+        for count, events in (
+            (2, ((None, "x"), (None, "y"), (0, None), (1, "y"))),
+            (1, ((None, "x"), (None, "y"), (0, "y"))),
+        ):
+            for sequence in permutations(events):
+                with self.subTest(count=count, sequence=sequence):
+                    hooks = self.trace()
+                    anonymous = hooks.launch_call("worker", INITIAL)
+                    launches = [dict(anonymous, tool_use_id=f"call-{i}") for i in range(count)]
+                    for launch in launches + [anonymous] * (3 - count):
+                        self.assertEqual(hooks.send("PreToolUse", **launch), {})
+                    for index, delivery in sequence:
+                        reply = dict(anonymous if index is None else launches[index])
+                        if delivery:
+                            reply["hook_run_id"] = delivery
+                        hooks.send("PostToolUse", **reply, tool_response={"success": False})
+                    self.assertIn("SubagentStart", hooks.denied_launch(REVIEWER, INITIAL))
+                    hooks.send("PostToolUse", **anonymous, hook_run_id="z", tool_response={"success": False})
+                    hooks.complete_pair(INITIAL)
+                    hooks.complete_pair(FINAL)
+                    self.assertEqual(hooks.send("Stop"), {})
+
+    def test_refusals_follow_admission_order_across_retries(self):
+        # All interleavings of three launches and their three distinct replies.
+        for schedule in ("+++xyz", "++x+yz", "++xy+z", "+x++yz", "+x+y+z"):
+            for named in ({0}, {0, 1}, {0, 2}):
+                with self.subTest(schedule=schedule, named=named):
+                    hooks = self.trace()
+                    anonymous = hooks.launch_call("worker", INITIAL)
+                    launched = 0
+                    for event in schedule:
+                        if event == "+":
+                            call = dict(anonymous)
+                            if launched in named:
+                                call["tool_use_id"] = str(launched)
+                            self.assertEqual(hooks.send("PreToolUse", **call), {})
+                            if launched in named:
+                                self.reject(hooks, call)
+                                hooks.send("PreToolUse", tool_name="read_file")
+                            launched += 1
+                        else:
+                            hooks.send("PostToolUse", **anonymous, hook_run_id=event, tool_response={"success": False})
+                    hooks.complete_pair(INITIAL)
+                    hooks.complete_pair(FINAL)
+                    self.assertEqual(hooks.send("Stop"), {})
+
+    def test_two_deliveries_of_the_same_call_are_one_refusal(self):
+        for sequence in permutations(("x", "y", "named-x", "named-y")):
+            with self.subTest(sequence=sequence):
+                hooks = self.trace()
+                call = hooks.pending_launch("worker", INITIAL, identified=True)
+                other = {key: value for key, value in call.items() if key != "tool_use_id"}
+                self.assertEqual(hooks.send("PreToolUse", **other), {})
+                for step in sequence:
+                    reply = call if step.startswith("named") else other
+                    hooks.send("PostToolUse", **reply, hook_run_id=step[-1], tool_response={"success": False})
+                self.assertIn("SubagentStart", hooks.denied_launch(REVIEWER, INITIAL))
+                hooks.send("PostToolUse", **other, hook_run_id="z", tool_response={"success": False})
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_positive_worker_identity_replaces_a_tentative_refusal(self):
+        for sequence in permutations(("x", "y", "success", "link")):
+            with self.subTest(sequence=sequence):
+                hooks = self.trace()
+                named = hooks.pending_launch("worker", INITIAL, identified=True)
+                other = {key: value for key, value in named.items() if key != "tool_use_id"}
+                self.assertEqual(hooks.send("PreToolUse", **other), {})
+                worker = hooks.new_agent("worker")
+                for step in sequence:
+                    if step == "success":
+                        hooks.send("PostToolUse", **other, tool_response=worker)
+                    else:
+                        reply = other if step == "y" else named
+                        delivery = "x" if step == "x" else "y"
+                        hooks.send("PostToolUse", **reply, hook_run_id=delivery, tool_response={"success": False})
+                hooks.send("SubagentStart", **worker)
+                self.assertIn("SubagentStop", hooks.denied_launch(REVIEWER, INITIAL))
+                hooks.finish(**worker)
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_refined_call_receipt_counts_once_regardless_of_delivery_order(self):
+        for events, complete in (
+            (("weak", "delivery", "both"), False),
+            (("call", "both", "other"), True),
+            (("weak", "call", "delivery", "both"), False),
+            (("weak", "both", "delivery", "other"), True),
+        ):
+            for sequence in permutations(events):
+                with self.subTest(sequence=sequence):
+                    hooks = self.trace()
+                    named = hooks.pending_launch("worker", INITIAL, identified=True)
+                    anonymous = {key: value for key, value in named.items() if key != "tool_use_id"}
+                    self.assertEqual(hooks.send("PreToolUse", **anonymous), {})
+                    replies = {
+                        "weak": anonymous, "call": named,
+                        "delivery": dict(anonymous, hook_run_id="x"),
+                        "both": dict(named, hook_run_id="x"),
+                        "other": dict(anonymous, hook_run_id="y"),
+                    }
+                    for event in sequence:
+                        hooks.send("PostToolUse", **replies[event], tool_response={"success": False})
+                    if not complete:
+                        self.assertIn("SubagentStart", hooks.denied_launch(REVIEWER, INITIAL))
+                        hooks.send("PostToolUse", **replies["other"], tool_response={"success": False})
+                    hooks.complete_pair(INITIAL)
+                    hooks.complete_pair(FINAL)
+                    self.assertEqual(hooks.send("Stop"), {})
+
+    def test_new_identified_attempt_cannot_claim_an_earlier_anonymous_refusal(self):
+        for logged in (False, True):
+            with self.subTest(logged=logged):
+                hooks = self.trace()
+                anonymous = hooks.pending_launch("worker", INITIAL)
+                hooks.send("PostToolUse", **anonymous, tool_response={"success": False})
+                retry = dict(anonymous, tool_use_id="replacement")
+                self.assertEqual(hooks.send("PreToolUse", **retry), {})
+                if logged:
+                    self.reject(hooks, retry)
+                    hooks.send("PreToolUse", tool_name="read_file")
+                hooks.send("PostToolUse", **(anonymous if logged else retry), hook_run_id="new",
+                           tool_response={"success": False})
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_refined_refusal_revokes_votes_before_another_attempt(self):
+        for reuse in (None, "worker", "patch"):
+            with self.subTest(reuse=reuse):
+                hooks = self.trace()
+                named = hooks.pending_launch("worker", INITIAL, identified=True)
+                other = {key: value for key, value in named.items() if key != "tool_use_id"}
+                self.assertEqual(hooks.send("PreToolUse", **other), {})
+                for reply in (named, other, dict(other, hook_run_id="x")):
+                    hooks.send("PostToolUse", **reply, tool_response={"success": False})
+                original = hooks.root["turn_id"]
+                if reuse:
+                    hooks.send("Interrupt")
+                    hooks.root["turn_id"] = "next"
+                    hooks.send("UserPromptSubmit", prompt="next request")
+                    # The same call ID belongs to an independent operation in the new request.
+                    if reuse == "worker":
+                        self.assertEqual(hooks.send("PreToolUse", **named), {})
+                        hooks.send("PostToolUse", **named, hook_run_id="next", tool_response={"success": False})
+                    else:
+                        edit = dict(tool_name="apply_patch", tool_use_id=named["tool_use_id"])
+                        hooks.send("PreToolUse", **edit)
+                        hooks.send("PostToolUse", **edit)
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                # The two observations now turn out to refer to the same worker.
+                hooks.send("PostToolUse", **named, turn_id=original, hook_run_id="x", tool_response={"success": False})
+                self.assertIn("SubagentStart", hooks.denied_launch(REVIEWER, INITIAL))
+                hooks.send("PostToolUse", **other, turn_id=original, hook_run_id="y", tool_response={"success": False})
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_positive_receipt_after_a_logged_rejection_blocks_approval(self):
+        for role, name_only in product(("worker", REVIEWER), (False, True)):
+            with self.subTest(role=role, name_only=name_only):
+                hooks = self.trace()
+                call = hooks.pending_launch(role, INITIAL, identified=True)
+                self.reject(hooks, call)
+                hooks.send("PreToolUse", tool_name="read_file")
+                result = {"task_name": call["tool_input"]["task_name"]} if name_only else hooks.new_agent(role)
+                hooks.send("PostToolUse", **call, tool_response=result)
+                self.assertIn("Противоречивый результат запуска", hooks.denied_launch(ARCHITECT, INITIAL))
+                hooks.assert_closed("Противоречивый результат запуска")
+
+    def test_only_the_rejection_of_this_pending_spawn_releases_a_role(self):
+        hooks = self.trace()
+        call = hooks.pending_launch(REVIEWER, INITIAL, identified=True)
+        self.reject(hooks, dict(call, tool_use_id="elsewhere"))
+        for mismatch in (dict(thread="unrelated"), dict(turn="earlier"), dict(tool="wait_agent"),
+                         dict(level="INFO"), dict(target="test"), dict(error="not a confirmed rejection")):
+            self.reject(hooks, call, **mismatch)
+        hooks.assert_no_replacement(REVIEWER, INITIAL)
+        child = hooks.new_agent(REVIEWER)
+        hooks.send("SubagentStart", **child)
+        self.reject(hooks, call)
+        hooks.assert_no_replacement(REVIEWER, INITIAL)
+        hooks.send("PostToolUse", **call, tool_response=child)
+        hooks.finish(**child)
+        peer = hooks.new_agent(ARCHITECT)
+        hooks.launch(peer, INITIAL)
+        hooks.finish(**peer)
+        hooks.complete_pair(FINAL)
+        self.assertEqual(hooks.send("Stop"), {})
+
+    def test_used_task_name_is_rejected_before_reserving_any_role(self):
+        for role, phase in ((REVIEWER, INITIAL), (ARCHITECT, FINAL), ("worker", INITIAL)):
+            with self.subTest(role=role, phase=phase):
+                hooks = self.trace(phase)
+                call = hooks.launch_call(role, phase, identified=True)
+                name = call["tool_input"]["task_name"]
+                db = sqlite3.connect(hooks.directory / "thread_history_1.sqlite")
+                self.addCleanup(db.close)
+                item = dict(type="subAgentActivity", kind="started", id="old", agentThreadId="earlier",
+                            agentPath=f"{ROOT_AGENT}/{name}")
+                with db:
+                    db.execute("CREATE TABLE thread_items(thread_id, turn_id, item_id, item_type, item_json)")
+                    db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",
+                               (hooks.root["session_id"], "previous", "old", item["type"], json.dumps(item)))
+                answer = hooks.send("PreToolUse", **call).get("hookSpecificOutput", {})
+                self.assertEqual(answer.get("permissionDecision"), "deny")
+                self.assertIn("task_name", answer["permissionDecisionReason"])
+                status = review_status(hooks.directory, digest(hooks.root["session_id"]))
+                self.assertFalse(status["busy"])
+                hooks.complete_pair(phase, identified=True)
+                if phase == INITIAL:
+                    hooks.complete_pair(FINAL, identified=True)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_rejection_after_reminder_uses_original_parent_and_only_releases_its_own_role(self):
+        hooks = self.trace()
+        launch = hooks.pending_launch(REVIEWER, INITIAL, identified=True)
+        other = hooks.pending_launch(ARCHITECT, INITIAL, identified=True)
+        old = hooks.root["turn_id"]
+        reminder = hooks.send("Stop")["reason"]
+        hooks.root["turn_id"] = "resume"
+        hooks.send("UserPromptSubmit", prompt=reminder)
+        self.reject(hooks, launch)
+        hooks.assert_no_replacement(REVIEWER, INITIAL)
+        self.reject(hooks, launch, turn=old)
+        self.assertIn("review-id:", hooks.denied_launch(REVIEWER, INITIAL))
+        hooks.assert_no_replacement(ARCHITECT, INITIAL)
+        peer = hooks.new_agent(ARCHITECT)
+        hooks.send("PostToolUse", **other, tool_response=peer, turn_id=old)
+        hooks.send("SubagentStart", **peer)
+        hooks.finish(**peer)
+        self.assertEqual(review_status(hooks.directory, digest(hooks.root["session_id"]))["initial"], 1)
+
+    def test_unavailable_or_untrusted_log_cannot_release_an_unanswered_launch(self):
+        hooks = self.trace()
+        call = hooks.pending_launch(REVIEWER, INITIAL, identified=True)
+        log = hooks.directory / "logs_2.sqlite"
+        hooks.assert_no_replacement(REVIEWER, INITIAL)
+        self.assertFalse(log.exists())
+        self.reject(hooks, call)
+        log.chmod(0o666)
+        hooks.assert_no_replacement(REVIEWER, INITIAL)
+        log.unlink()
+        log.write_bytes(b"invalid")
+        hooks.assert_no_replacement(REVIEWER, INITIAL)
+
+    def test_explicit_rejections_use_the_same_retry_when_the_tool_does_reply(self):
+        for reason in (f"agent path `{ROOT_AGENT}/review_1` already exists", "collab spawn failed: agent thread limit reached"):
+            with self.subTest(reason=reason):
+                hooks = self.trace()
+                call = hooks.pending_launch(REVIEWER, INITIAL, identified=True)
+                hooks.send("PostToolUse", **call, tool_response=reason)
+                hooks.complete_marked_pair(REVIEWER, INITIAL)
+                hooks.complete_marked_pair(REVIEWER, FINAL)
+                self.assertEqual(hooks.send("Stop"), {})
+
+    def test_thread_limit_releases_the_worker_but_an_unconfirmed_failure_does_not(self):
+        hooks = self.trace()
+        call = hooks.pending_launch("worker", INITIAL, identified=True)
+        self.reject(hooks, call, error="collab spawn failed: timed out")
+        self.assertIn("PostToolUse", hooks.denied_launch(REVIEWER, INITIAL))
+        self.reject(hooks, call, error="collab spawn failed: agent thread limit reached")
+        hooks.complete_pair(INITIAL)
+        hooks.complete_pair(FINAL)
+        self.assertEqual(hooks.send("Stop"), {})
+
+    def test_name_only_receipt_is_not_an_unanswered_launch(self):
+        hooks = self.trace()
+        call = hooks.pending_launch(REVIEWER, INITIAL, identified=True)
+        hooks.send("PostToolUse", **call, tool_response={"task_name": call["tool_input"]["task_name"]})
+        self.reject(hooks, call)
+        hooks.assert_no_replacement(REVIEWER, INITIAL)
+        self.assertTrue(review_status(hooks.directory, digest(hooks.root["session_id"]))["busy"])
+
+    def test_second_collision_exhausts_the_existing_retry_budget(self):
+        hooks = self.trace()
+        self.reject(hooks, hooks.pending_launch(REVIEWER, INITIAL, identified=True))
+        marker = hooks.retry_marker(REVIEWER, INITIAL)
+        self.reject(hooks, hooks.pending_launch(REVIEWER, INITIAL, identified=True, marker=marker))
+        hooks.assert_closed("Повтор")

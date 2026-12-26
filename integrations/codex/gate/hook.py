@@ -224,17 +224,16 @@ class Hook:
             baseline = snapshot.fingerprint(Path(turn.root))
             store.bind_baseline(turn.run, state["revision"], baseline)
 
-    def finish_write(self, turn, tool, result):
+    def finish_write(self, turn, tool, result, *, failed=False):
         code = None
         if isinstance(result, dict):
             if result.get("session_id") or result.get("status") in ("running", "pending"):
                 turn.lose_events()
             code = result.get("exit_code", result.get("exitCode"))
-        failed = tool_failed(result) or code not in (None, 0)
         # A shell response may contain only stdout, including a partial or empty stream.
         if tool == "Bash" and type(code) is not int:
             turn.lose_events("Клиент не передал код завершения Bash в PostToolUse. Допуск отозван.")
-        if failed or turn.loss_reason:
+        if failed or tool_failed(result) or code not in (None, 0) or turn.loss_reason:
             self.require_client(turn)
             self.store.revoke_approval(turn.run, self.session, turn.root, self._environment(turn))
 

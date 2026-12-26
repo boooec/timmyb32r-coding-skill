@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import re
-import runpy
 import sqlite3
 import subprocess
 import sys
@@ -17,7 +16,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "review_hook.py"
-HANDLE = runpy.run_path(str(SCRIPT))["handle_event"]
+sys.path.insert(0, str(HERE))
+from review_hook import handle_event
 AGENT = {"agent_type": "timmy_reviewer", "agent_id": "review-a", "turn_id": "child-1"}
 
 
@@ -98,7 +98,7 @@ class HookTests(ReviewHookTestCase):
 
     def send(self, name, **values):
         event = {**self.root, "hook_event_name": name, **values}
-        return HANDLE(event, self.directory, tool_context=self.tool_context)
+        return handle_event(event, self.directory, tool_context=self.tool_context)
 
     def spawn(self, **args):
         return self.send(
@@ -2561,7 +2561,7 @@ class GateHookTests(ReviewHookTestCase):
         self.write_sequence = 0
 
     def send(self, name, **fields):
-        return HANDLE({**self.event, "hook_event_name": name, **fields}, self.directory)
+        return handle_event({**self.event, "hook_event_name": name, **fields}, self.directory)
 
     def submit(self):
         message = self.send("UserPromptSubmit", prompt="task")["hookSpecificOutput"]["additionalContext"]
@@ -2723,6 +2723,22 @@ class GateHookTests(ReviewHookTestCase):
         self.file.write_text("edited")
         args = {"agent_type": "timmy_tester", "fork_turns": "none", "task_name": "tester_token"}
         self.denied(self.send("PreToolUse", tool_name="spawn_agent", tool_input=args, tool_use_id="spawn"))
+
+    def test_worker_refusal_revokes_the_previous_check_until_rechecked(self):
+        for response in ("collab spawn failed: agent thread limit reached", '{"status":"failed"}', {"success": False}):
+            with self.subTest(response=response):
+                self.run_id = self.submit()
+                self.publish()
+                self.write("PostToolUse")
+                launch = self.pending_launch("worker", "[review]", identified=True)
+                self.send("PostToolUse", **launch, tool_response=response)
+                self.assertIsNone(self.store.read(self.run_id)["result"])
+                self.denied(self.launch(ROLES[0]))
+                self.publish()
+                self.write("PostToolUse")
+                self.pair()
+                self.pair("[final-review]")
+                self.assertEqual(self.send("Stop"), {})
 
     def test_rejected_worker_can_retry(self):
         def event(name, call):

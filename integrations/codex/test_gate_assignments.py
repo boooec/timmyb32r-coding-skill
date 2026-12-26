@@ -1,5 +1,7 @@
 """Assignment evidence must survive reordered Codex hook deliveries."""
 
+import json
+import sqlite3
 from itertools import permutations, product
 import unittest
 from unittest.mock import patch
@@ -606,6 +608,90 @@ class AssignmentTests(unittest.TestCase):
         call = hooks.call(args, "spawn_agent")
         self.assertEqual(hooks.send("PreToolUse", **call), {})
         return hooks, call
+
+    def test_name_only_receipt_requires_the_exact_local_launch_and_both_lifecycle_events(self):
+        for fault in ("no index", "no receipt", "no start", "no stop", "other parent", "other turn",
+                      "other call", "other child", "message", "completion", "bad id", "broken json", None):
+            with self.subTest(fault=fault):
+                hooks = self.begin(INITIAL)
+                call = hooks.pending_launch(REVIEWER, INITIAL, identified=True)
+                child = hooks.new_agent(REVIEWER)
+                if fault != "no receipt":
+                    hooks.send("PostToolUse", **call, tool_response={"task_name": call["tool_input"]["task_name"]})
+                if fault != "no start":
+                    hooks.send("SubagentStart", **child)
+                if fault != "no stop":
+                    hooks.finish(**child)
+                self.assertEqual(self.votes(hooks, INITIAL), 0)
+                path = hooks.directory / "thread_history_1.sqlite"
+                if fault != "no index":
+                    db = sqlite3.connect(path)
+                    self.addCleanup(db.close)
+                    key = "another" if fault == "other call" else call["tool_use_id"]
+                    item = dict(type="subAgentActivity", kind="completed" if fault == "completion" else "started",
+                                id="wrong" if fault == "bad id" else key,
+                                agentThreadId="different" if fault == "other child" else child["agent_id"])
+                    with db:
+                        db.execute("CREATE TABLE thread_items(thread_id, turn_id, item_id, item_type, item_json)")
+                        db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",
+                                   ("unrelated" if fault == "other parent" else hooks.root["session_id"],
+                                    "old" if fault == "other turn" else hooks.root["turn_id"], key,
+                                    "agentMessage" if fault == "message" else item["type"],
+                                    "{" if fault == "broken json" else json.dumps(item)))
+                with patch.dict("os.environ", CODEX_HOME=str(hooks.directory)):
+                    hooks.send("Stop")
+                self.assertEqual(self.votes(hooks, INITIAL), int(fault is None))
+                self.assertEqual(path.exists(), fault != "no index")
+
+    def test_delayed_index_uses_original_parent_for_both_roles_after_a_reminder(self):
+        for role in (REVIEWER, "worker"):
+            with self.subTest(role=role):
+                hooks = self.begin(INITIAL)
+                hooks.send("PostToolUse", tool_name="apply_patch")
+                launch = hooks.pending_launch(role, INITIAL, identified=True)
+                call = launch["tool_use_id"]
+                child = hooks.new_agent(role)
+                hooks.send("SubagentStart", **child)
+                hooks.send("PostToolUse", **launch, tool_response={"task_name": launch["tool_input"]["task_name"]})
+                hooks.finish(**child)
+                if role == REVIEWER:
+                    peer = hooks.new_agent(ARCHITECT)
+                    hooks.launch(peer)
+                    hooks.finish(**peer)
+                with patch.dict("os.environ", CODEX_HOME=str(hooks.directory)):
+                    reminder = hooks.send("Stop")["reason"]
+                    original = hooks.root["turn_id"]
+                    hooks.root["turn_id"] = "resume"
+                    hooks.send("UserPromptSubmit", prompt=reminder)
+                    db = sqlite3.connect(hooks.directory / "thread_history_1.sqlite")
+                    self.addCleanup(db.close)
+                    db.execute("CREATE TABLE thread_items(thread_id, turn_id, item_id, item_type, item_json)")
+                    for turn in ("resume", original):
+                        item = dict(type="subAgentActivity", kind="started", id=call, agentThreadId=child["agent_id"])
+                        with db:
+                            db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",
+                                       (hooks.root["session_id"], turn, call, item["type"], json.dumps(item)))
+                        hooks.send("PreToolUse", tool_name="read_file")
+                        status = review_status(hooks.directory, digest(hooks.root["session_id"]))
+                        self.assertEqual(status["busy"], turn != original)
+                    if role == "worker":
+                        hooks.complete_pair(INITIAL)
+                    hooks.complete_pair(FINAL)
+                    self.assertEqual(hooks.send("Stop"), {})
+
+    def test_strict_review_never_uses_local_history_as_client_confirmation(self):
+        hooks, call = self.strict_launch()
+        child = dict(agent_type=REVIEWER, agent_id="first", turn_id="turn")
+        hooks.send("SubagentStart", **child)
+        hooks.send("PostToolUse", **call, tool_response={"task_name": "review_first"})
+        stop = hooks.send("SubagentStop", **child, last_assistant_message="PASS")
+        hooks.confirm(stop, child)
+        with patch("review_hook.started_agents", side_effect=AssertionError):
+            hooks.review()
+        key = digest(hooks.event["session_id"])
+        self.assertEqual(review_status(hooks.directory, key)["initial"], 0)
+        hooks.client_event("launch", call=call["tool_use_id"], agent="first", parent_turn="parent")
+        self.assertEqual(review_status(hooks.directory, key)["initial"], 1)
 
     def test_strict_close_waits_for_client_launch_and_releases_the_pending_stop(self):
         hooks, call = self.strict_launch()

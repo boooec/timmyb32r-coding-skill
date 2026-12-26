@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -130,6 +131,74 @@ class InstallationTests(unittest.TestCase):
         result = send("PreToolUse", tool_name="apply_patch", tool_input={"command": patch})
         self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_registered_project_does_not_disable_commands_or_review_in_another_project(self):
+        self.install(sys.executable)
+        other = self.root.with_name("report-tools")
+        other.mkdir()
+        (other / "link").symlink_to(self.root)
+        event = dict(session_id="other", turn_id="turn", cwd=str(other))
+
+        def send(name, **args):
+            payload = dict(event, hook_event_name=name, **args)
+            result = self.invoke(sys.executable, "-I", "-B", self.hook, data=json.dumps(payload).encode())
+            return json.loads(result.stdout)
+
+        start = send("UserPromptSubmit", prompt="Change the tools")
+        self.assertNotIn("Quality Gate R=", start["hookSpecificOutput"]["additionalContext"])
+        local = "*** Begin Patch\n*** Add File: local.go\n+package tools\n*** End Patch"
+        for index, (tool, args) in enumerate((
+            ("exec_command", {"cmd": "make check", "workdir": None}),
+            ("Bash", {"command": "go test ./...", "workdir": str(other)}),
+            ("exec_command", {"cmd": "git commit -m example"}),
+            ("Edit", {"file_path": "tools.go"}),
+            ("Write", {"file_path": str(other / "new.go")}),
+            ("apply_patch", {"patch": local}),
+        )):
+            call = dict(tool_name=tool, tool_use_id=f"allowed-{index}", tool_input=args)
+            pre = send("PreToolUse", **call)
+            self.assertNotIn("permissionDecision", pre.get("hookSpecificOutput", {}), tool)
+            send("PostToolUse", **call, tool_response={"exit_code": 0})
+
+        patch = "*** Begin Patch\n*** Add File: " + str(self.root / "file") + "\n+new\n*** End Patch"
+        for index, (tool, args) in enumerate((
+            ("apply_patch", {"command": patch}),
+            ("apply_patch", {"patch": patch, "command": local}),
+            ("apply_patch", {"patch": local.replace("local.go", "link/main.go")}),
+            ("Edit", {"file_path": "link/main.go"}),
+            ("Write", {"file_path": str(self.root / "new.go")}),
+            ("Bash", {"command": "make", "workdir": "../report"}),
+            ("exec_command", {"cmd": "make", "workdir": str(self.root)}),
+        )):
+            reply = send("PreToolUse", tool_name=tool, tool_use_id=str(index), tool_input=args)
+            self.assertEqual(reply["hookSpecificOutput"]["permissionDecision"], "deny", tool)
+        alias = self.root.with_name("REPORT")
+        if alias.exists() and alias.samefile(self.root):
+            reply = send("PreToolUse", tool_name="Write", tool_use_id="alias",
+                         tool_input={"file_path": str(alias / "not-yet-created" / "new.go")})
+            self.assertEqual(reply["hookSpecificOutput"]["permissionDecision"], "deny")
+        stop = send("Stop")
+        self.assertEqual(stop["decision"], "block")
+        self.assertIn("[review]", stop["reason"])
+        history = sqlite3.connect(Path(self.env["CODEX_HOME"]) / "thread_history_1.sqlite")
+        self.addCleanup(history.close)
+        history.execute("CREATE TABLE thread_items(thread_id, turn_id, item_id, item_type, item_json)")
+
+        def launch(role, agent, args):
+            call = dict(tool_name="spawn_agent", tool_use_id="call-" + agent, tool_input=args)
+            self.assertEqual(send("PreToolUse", **call), {})
+            child = dict(agent_id=agent, agent_type=role, turn_id="child-" + agent)
+            send("SubagentStart", **child)
+            send("PostToolUse", **call, tool_response={"task_name": args["task_name"]})
+            send("SubagentStop", **child, last_assistant_message="PASS")
+            # The local projection may lag behind the launch response and even the vote.
+            item = dict(type="subAgentActivity", kind="started", id=call["tool_use_id"], agentThreadId=agent)
+            with history:
+                history.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",
+                                ("other", "turn", item["id"], item["type"], json.dumps(item)))
+
+        launch("worker", "worker-a", dict(agent_type="worker", task_name="worker_a"))
+        self.finish_reviews(send, launch)
+
     def test_installed_mcp_has_instructions_and_exclusive_write_access(self):
         profile = json.loads(self.profile.read_bytes())
         profile.update(transport="mcp", public_interface="report export --id 7")
@@ -170,17 +239,25 @@ cp "$src/review_hook.py" "$scripts/review_hook.py"
         event("UserPromptSubmit", prompt="Change a function.")
         event("PostToolUse", tool_name="apply_patch")
         self.assertEqual(event("Stop")["decision"], "block")
+        self.finish_reviews(event)
+
+    def finish_reviews(self, event, launch=None):
         for phase in ("[review]", "[final-review]"):
             for role in ("timmy_reviewer", "timmy_architect"):
                 agent = phase + role
                 args = dict(agent_type=role, message=phase, fork_turns="none",
                             task_name=phase.strip("[]").replace("-", "_") + "_" + role)
+                if launch:
+                    launch(role, agent, args)
+                    continue
                 self.assertEqual(event("PreToolUse", tool_name="spawn_agent", tool_input=args), {})
                 child = dict(agent_id=agent, agent_type=role)
                 event("SubagentStart", **child)
                 event("SubagentStop", **child, last_assistant_message="PASS")
             if phase == "[review]":
-                self.assertEqual(event("Stop")["decision"], "block")
+                stop = event("Stop")
+                self.assertEqual(stop["decision"], "block")
+                self.assertIn("[final-review]", stop["reason"])
         self.assertEqual(event("Stop"), {})
 
     def test_refuses_to_replace_settings(self):

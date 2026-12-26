@@ -13,13 +13,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gate import contracts
-from gate.hook import CLIENT_ERROR, Hook, TESTER, registry, select_project, tool_failed
+from gate.hook import CLIENT_ERROR, Hook, TESTER, tool_failed
+from gate.launch_history import started_agents
 from gate.messages import (CHECK_INSTRUCTIONS, FOLLOWUP, REMINDER, ROLE_INSTRUCTIONS, START, TASK_PREFIX,
                            assignment_marker, context, deny, matches_phase, retry_marker)
 from gate.persistence import review_status, update_session
 from gate.progress import review_checks
 from gate.session import DISPUTE_MESSAGE, ROLES, UNVERIFIED, Observation, StopDecision, digest
-from gate.tools import ToolEffect, patch_in_project, patch_paths, tool_effect, tool_name
+from gate.tools import ToolEffect, patch_in_project, tool_effect, tool_name
 from gate.turn import MCP
 
 
@@ -97,6 +98,8 @@ class Hooks:
         session.closed = session.refusal(self.now)
         if name == "UserPromptSubmit":
             return self.submit(event)
+        if name in ("Stop", "PreToolUse", "PostToolUse"):
+            self.resolve_launches(event)
         if name == "Stop":
             return self.stop(event)
         if name == "PreToolUse" and event.get("agent_type") == TESTER:
@@ -117,6 +120,19 @@ class Hooks:
                 return {}
             return self.tool(event)
         return {}
+
+    def resolve_launches(self, event):
+        """Codex can publish the launch after PostToolUse. Recheck at parent boundaries."""
+        session = self.session
+        if (session.gate or session.closed or session.disputed or event.get("agent_id")
+                or event.get("agent_type") or _hashed(event.get("turn_id")) != session.turn):
+            return
+        pending = session.unresolved_launches()
+        if not pending:
+            return
+        for key, agent in started_agents(event["session_id"], pending).items():
+            session.resolve_launch(pending[key], agent)
+        session.settle()
 
     def submit(self, event):
         if event.get("agent_id") or event.get("agent_type"):
@@ -471,7 +487,8 @@ class Hooks:
                     session.fail(gate.loss_reason)
             else:
                 session.response(call, turn, target, child, failed=failed, origin=_hashed(result.get("turn_id")),
-                                 observation_only=True, fingerprint=fingerprint)
+                                 observation_only=True, fingerprint=fingerprint,
+                                 name_only=bool(result.get("task_name")) and "agent_id" not in result)
             return {}
         if not pre and spawn and target not in ROLES and self.worker_response(event, owner, call, target):
             return {}
@@ -516,11 +533,8 @@ class Hooks:
         if pre:
             if session.used(key):
                 return deny("Операция уже зарегистрирована.")
-            profiles = registry(self.hook.directory)
-            if profiles and effect != ToolEffect.READ:
-                paths = patch_paths(args.get("command", args.get("patch", "")), event["cwd"]) if tool == "apply_patch" else []
-                if not paths or any(select_project(profiles, path) for path in paths):
-                    return deny("Открой подключённый проект через timmy-gate client.")
+            if effect == ToolEffect.MAY_WRITE and self.hook.requires_client(event["cwd"], tool, args):
+                return deny("Открой подключённый проект через timmy-gate client.")
             session.start_operation(key, owner)
         elif not operation:
             self.command_result(event, tool, key, owner, actor, polled)

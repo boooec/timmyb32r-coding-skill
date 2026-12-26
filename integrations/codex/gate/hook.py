@@ -8,6 +8,7 @@ from pathlib import Path
 from . import contracts, snapshot, client
 from .session import digest
 from .store import MissingRun
+from .tools import patch_paths
 from .turn import Turn
 
 TESTER = "timmy_tester"
@@ -43,22 +44,34 @@ def _profile(directory, cwd):
     return select_project(profiles, cwd) if profiles else None
 
 
-def select_project(profiles, cwd):
+def _contains(root, target):
+    # resolve() follows links but preserves spelling on case-insensitive volumes.
+    # Check the directory itself even when the file to be created does not exist.
+    if target.is_relative_to(root):
+        return True
+    try:
+        return root.samefile(Path(*target.parts[:len(root.parts)]))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _projects(profiles):
     if not isinstance(profiles, list) or not profiles:
         raise ValueError("Нужен непустой список проектов.")
-    roots = []
-    selected = None
-    target = Path(cwd).resolve()
+    projects = {}
     for profile in profiles:
         root = Path(profile["root"])
         if not root.is_absolute() or root.resolve() != root:
             raise ValueError("Нужен абсолютный путь к проекту.")
-        if any(root.is_relative_to(other) or other.is_relative_to(root) for other in roots):
+        if any(_contains(other, root) or _contains(root, other) for other in projects):
             raise ValueError("Пересекающиеся проекты в профиле.")
-        roots.append(root)
-        if target.is_relative_to(root):
-            selected = profile
-    return selected
+        projects[root] = profile
+    return projects
+
+
+def select_project(profiles, cwd):
+    target = Path(cwd).resolve()
+    return next((profile for root, profile in _projects(profiles).items() if _contains(root, target)), None)
 
 
 def review_binding(state):
@@ -72,6 +85,25 @@ class Hook:
         self.store = store
         self.directory = directory
         self.session = session
+
+    def requires_client(self, cwd, tool, args):
+        """Check explicit write targets. The Codex sandbox confines shell commands."""
+        profiles = registry(self.directory)
+        if not profiles:
+            return False
+        roots = _projects(profiles)
+        workdir = (Path(cwd) / (args.get("workdir") or ".")).resolve()
+        if tool == "apply_patch":
+            patch = args.get("command", args.get("patch", ""))
+            if not isinstance(patch, str) or patch != args.get("patch", patch):
+                return True
+            paths = patch_paths(patch, workdir)
+        elif tool in {"Edit", "Write"}:
+            path = args.get("file_path")
+            paths = [(workdir / path).resolve()] if path else []
+        else:
+            return any(_contains(root, workdir) or _contains(workdir, root) for root in roots)
+        return not paths or any(_contains(root, path) for path in paths for root in roots)
 
     def open(self, cwd, prompt):
         profile = _profile(self.directory, cwd)

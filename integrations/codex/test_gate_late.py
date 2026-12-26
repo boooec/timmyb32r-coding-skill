@@ -76,6 +76,47 @@ class LateObjectionsTests(unittest.TestCase):
         hooks.verified_fix(source, 2, command)
         self.assertEqual(review_status(hooks.directory, key)["reminders"], 1)
 
+    def confirmed_vote(self, hooks, role, verdict):
+        child = dict(agent_type=role, agent_id="review_" + role, turn_id="first")
+        args = dict(agent_type=role, task_name=child["agent_id"], message=INITIAL, fork_turns="none")
+        call = hooks.call(args, "spawn_agent")
+        self.assertEqual(hooks.send("PreToolUse", **call), {})
+        hooks.client_event("launch", call=call["tool_use_id"], agent=child["agent_id"], parent_turn="parent")
+        hooks.send("SubagentStart", **child)
+        hooks.send("PostToolUse", **call, tool_response=child)
+        hooks.confirm(hooks.send("SubagentStop", **child, last_assistant_message=verdict), child)
+        return child
+
+    def test_resumed_reviewer_can_add_another_objection_after_four_fresh_votes(self):
+        for turn in ("first", "next"):
+            with self.subTest(turn=turn):
+                hooks = test_gate_mcp.GateMcpTests()
+                hooks.setUp()
+                self.addCleanup(hooks.doCleanups)
+                hooks.bind_client()
+                self.assertEqual(hooks.invoke(hooks.submit_candidate())["status"], "PASS")
+                child = self.confirmed_vote(hooks, REVIEWER, "CHANGES\nMissing case")
+                hooks.strict_vote(INITIAL, ARCHITECT, "PASS")
+                status = dict(action="status", run=hooks.run_id)
+                first, = hooks.invoke(status)["review"]["findings"]
+                for phase in (INITIAL, FINAL):
+                    for role in (REVIEWER, ARCHITECT):
+                        hooks.strict_vote(phase, role, f"PASS\n{first}: checked CLI")
+                self.assertEqual(hooks.invoke(status)["review"]["completion"], "READY")
+
+                resumed = dict(child, turn_id=turn)
+                hooks.client_event("resume", agent=child["agent_id"], turn=turn, parent=False)
+                hooks.confirm(hooks.send("SubagentStop", **resumed, last_assistant_message="CHANGES\nWrong return",
+                                         hook_run_id="new-stop"), resumed)
+                review = hooks.invoke(status)["review"]
+                self.assertEqual((review["initial"], review["final"]), (0, 0))
+                self.assertIn(first, review["findings"])
+                self.assertEqual(len(review["findings"]), 2)
+                context = hooks.strict_vote(INITIAL, REVIEWER, f"PASS\n{first}: checked CLI")
+                for finding in review["findings"]:
+                    self.assertIn(finding, context)
+                self.assertEqual(hooks.invoke(status)["review"]["initial"], 0)
+
     def test_second_objection_reopens_review_and_joins_the_next_brief(self):
         hooks = test_gate_mcp.GateMcpTests()
         hooks.setUp()
@@ -83,14 +124,7 @@ class LateObjectionsTests(unittest.TestCase):
         hooks.bind_client()
         self.assertEqual(hooks.invoke(hooks.submit_candidate())["status"], "PASS")
         hooks.strict_vote(INITIAL, REVIEWER, "CHANGES\nMissing case")
-        child = dict(agent_type=ARCHITECT, agent_id="review_peer", turn_id="first")
-        args = dict(agent_type=ARCHITECT, task_name="review_peer", message=INITIAL, fork_turns="none")
-        call = hooks.call(args, "spawn_agent")
-        self.assertEqual(hooks.send("PreToolUse", **call), {})
-        hooks.client_event("launch", call=call["tool_use_id"], agent="review_peer", parent_turn="parent")
-        hooks.send("SubagentStart", **child)
-        hooks.send("PostToolUse", **call, tool_response=child)
-        hooks.confirm(hooks.send("SubagentStop", **child, last_assistant_message="PASS"), child)
+        child = self.confirmed_vote(hooks, ARCHITECT, "PASS")
 
         status = dict(action="status", run=hooks.run_id)
         first, = hooks.invoke(status)["review"]["findings"]

@@ -109,7 +109,6 @@ class _Launch:
 @dataclass
 class _Turn:
     id: str
-    subagent_started: bool = False
     marker: str | None = None
     blocked_marker: str | None = None
     turn_changes: list[tuple[str, str, str]] = field(default_factory=list)
@@ -129,6 +128,7 @@ class Client:
         self.markers = set()
         self.turns = {}
         self.children = {}
+        self.started_children = set()
         self.before_launch = {}
         self.loaded = set()
         self.closed = set()
@@ -212,11 +212,13 @@ class Client:
             raise ValueError("Изменилась привязка клиента")
         record_client_event(self.directory, self.session, self.hooks, event)
 
-    def _recheck(self, children):
+    def _check_parent_hooks(self):
         self._check_hooks()
         self._check_hooks(self.thread)
-        for child in children:
-            self._check_hooks(child)
+
+    def _drain_pending(self):
+        while self.pending:
+            self._receive()
 
     def _loaded(self, thread):
         from .session import digest as session_key
@@ -250,10 +252,11 @@ class Client:
             self.before_launch.setdefault(owner, []).append(event)
             return
         if not parent and event["kind"] == "stop":
-            self._recheck([owner])
+            self._check_parent_hooks()
+            self._check_hooks(owner)
         self._record(agent=owner, parent=parent, **event)
 
-    def _activity(self, owner, turn, *, prompt=False):
+    def _activity(self, owner, turn, *, prompt=False, turn_started=False):
         if owner in self.closed or owner in self.cancelled:
             raise ValueError("Поток возобновился после закрытия. Перезагрузи беседу.")
         if any(key[0] == owner and name in STOPS for key, name in self.active_hooks.items()):
@@ -261,6 +264,8 @@ class Client:
         current = self.turns.get(owner)
         if current and current.completed:
             self._record_turn(owner, kind="resume", turn=turn)
+            if owner != self.thread and not turn_started:
+                raise ValueError("Для продолжения дочернего потока нужен turn/started")
             current = None
         if current is None:
             current = self.turns[owner] = _Turn(turn)
@@ -283,8 +288,12 @@ class Client:
                 or type(run["displayOrder"]) is not int or type(run["startedAt"]) is not int
                 or run["handlerType"] != "command" or run["executionMode"] != "sync"):
             raise ValueError(f"Событие от незарегистрированного обработчика {name}")
-        if name in ("stop", "subagentStop", "subagentStart"):
-            if run["scope"] != "turn" or (name == "stop") != (owner == self.thread):
+        if name == "subagentStart" or name in STOPS:
+            # Codex scopes startup to the thread but reports the active child turn on both notifications.
+            scope = "thread" if name == "subagentStart" else "turn"
+            if run["scope"] != scope:
+                raise ValueError(f"Неверный scope обработчика {name}, ожидается {scope}")
+            if (name == "stop") != (owner == self.thread):
                 raise ValueError(f"Неверный поток обработчика {name}")
             _identifier(turn)
         key = owner, turn, _identifier(run["id"]), run["startedAt"]
@@ -302,7 +311,9 @@ class Client:
         if run["status"] not in ("completed", "blocked"):
             raise ValueError("Ошибка выполнения хука " + name)
         if name == "subagentStart":
-            self.turns[owner].subagent_started = run["status"] == "completed"
+            if owner in self.started_children or run["status"] != "completed":
+                raise ValueError("Повторный или неподтверждённый subagentStart")
+            self.started_children.add(owner)
         if name in STOPS:
             self._stop(owner, run)
 
@@ -329,7 +340,7 @@ class Client:
         if (not turn or turn.completed or result["id"] != turn.id or result["status"] != "completed"
                 or result.get("error") is not None or any(key[0] == owner for key in self.active_hooks)):
             raise ValueError("Ход Codex не завершён")
-        if not turn.marker or (owner != self.thread and not turn.subagent_started):
+        if not turn.marker or (owner != self.thread and owner not in self.started_children):
             raise ValueError("Клиент не подтвердил последнюю остановку")
         turn.completed = True
         if owner != self.thread:
@@ -344,20 +355,28 @@ class Client:
         elif method == "turn/completed":
             self._complete(params)
         elif method == "turn/started":
-            self._activity(_identifier(params["threadId"]), _identifier(params["turn"]["id"]))
+            self._activity(_identifier(params["threadId"]), _identifier(params["turn"]["id"]), turn_started=True)
         elif method in ("item/started", "item/completed"):
             self._item(method, params)
-        elif method == "thread/closed":
-            owner = params["threadId"]
-            turn = self.turns.get(owner)
-            if owner not in self.children or turn and not turn.completed:
-                raise ValueError("Поток выгружен до подтверждения")
-            self.closed.add(owner)
+        elif method in ("thread/closed", "thread/status/changed"):
+            unloaded = method == "thread/closed" or params["status"]["type"] == "notLoaded"
+            self._thread_status(_identifier(params["threadId"]), unloaded)
         elif method == "thread/started":
             self._loaded(params["thread"])
         elif method in ("thread/settings/updated", "thread/environment/connected", "thread/environment/disconnected"):
             self._check_hooks()
             self._check_hooks(params["threadId"])
+
+    def _thread_status(self, owner, unloaded):
+        # Codex can evict a finished child to start the next one without sending thread/closed.
+        if not unloaded:
+            if owner in self.closed:
+                raise ValueError("Поток возобновился после закрытия. Перезагрузи беседу.")
+            return
+        turn = self.turns.get(owner)
+        if owner not in self.children or turn and not turn.completed:
+            raise ValueError("Поток выгружен до подтверждения")
+        self.closed.add(owner)
 
     def _item(self, method, params):
         item = params["item"]
@@ -394,9 +413,12 @@ class Client:
 
         # Publish only after checking all still-loaded threads. RPCs can race more
         # notifications, including a resumption of the very same turn.
-        self._recheck(sorted(self.children.keys() - self.closed))
-        while self.pending:
-            self._receive()
+        self._check_parent_hooks()
+        self._drain_pending()
+        for child in sorted(self.children):
+            if child not in self.closed:
+                self._check_hooks(child)
+                self._drain_pending()
         participants = self.children.keys() | {thread}
         if (self.turns[thread] is not parent or self.active_hooks
                 or (self.turns.keys() | self.loaded) - participants

@@ -17,7 +17,7 @@ class ReviewTurn:
         return self.state in ("running", "finished", "reopened")
 
     def observe(self, kind):
-        if not self.started:
+        if kind == "resume" or not self.started:
             self.state = "running" if kind in ("start", "resume") else "observed"
 
     @property
@@ -29,11 +29,16 @@ class ReviewTurn:
             self.early = asdict(event)
 
     def finish(self, verdict):
-        if self.verdict == "DISPUTED" or self.verdict == "CHANGES" and verdict != "DISPUTED":
-            return False
-        self.verdict = verdict
-        if self.state == "running":
+        """Close a confirmed execution even when an earlier objection still wins."""
+        fresh = self.state == "running"
+        if fresh:
             self.state = "finished"
+        if self.verdict == "DISPUTED":
+            return False
+        if self.verdict == "CHANGES" and verdict != "DISPUTED":
+            # Only a confirmed resume can supply another finding under the same turn ID.
+            return fresh and verdict == "CHANGES"
+        self.verdict = verdict
         return True
 
 
@@ -137,6 +142,7 @@ class Assignment:
     call: str = ""
     fingerprint: str = ""
     ticket: str = ""
+    name_only: bool = False
     expected: str = ""
     observed: str = ""
     origin: str = ""

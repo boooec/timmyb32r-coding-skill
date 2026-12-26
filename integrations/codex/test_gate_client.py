@@ -25,6 +25,10 @@ def finish(thread="parent", turn="turn", status="completed"):
     return dict(method="turn/completed", params=dict(threadId=thread, turn=dict(id=turn, status=status)))
 
 
+def thread_status(owner, status):
+    return dict(method="thread/status/changed", params=dict(threadId=owner, status=dict(type=status)))
+
+
 class AppServer:
     """Keep the original order when notifications race RPC responses."""
 
@@ -99,7 +103,8 @@ class ClientTests(unittest.TestCase):
     def hook(self, name="stop", thread="parent", turn="turn", marker="1" * 32, status="completed"):
         handler = next(h for h in self.response["data"][0]["hooks"] if h["eventName"] == name)
         self.stamp += 1
-        run = dict(id=name, eventName=name, handlerType="command", executionMode="sync", scope="turn",
+        scope = "thread" if name == "subagentStart" else "turn"
+        run = dict(id=name, eventName=name, handlerType="command", executionMode="sync", scope=scope,
                    startedAt=self.stamp, source="user", sourcePath=str(self.source),
                    displayOrder=handler["displayOrder"], entries=[], status="running")
         entries = []
@@ -110,13 +115,16 @@ class ClientTests(unittest.TestCase):
         return [dict(method="hook/started", params=params), dict(method="hook/completed", params=done)]
 
     def child(self, agent="child", turn="child-turn", marker="a" * 32):
-        return [*self.hook("subagentStart", agent, turn), *self.hook("subagentStop", agent, turn, marker),
-                finish(agent, turn)]
+        return [*self.hook("subagentStart", agent, turn), *self.child_stop(agent, turn, marker)]
+
+    def child_stop(self, agent, turn, marker):
+        return [*self.hook("subagentStop", agent, turn, marker), finish(agent, turn)]
 
     def run_events(self, *notifications, listing=None):
         self.events.clear()
         server = AppServer(listing or (lambda params: self.response), notifications)
         self.queries = server.queries
+        self.notifications = server.pending
         client = Client(server)
         key = client.bind(self.directory, self.session, "parent", self.root, self.config)
         path = binding(self.directory, self.session)
@@ -258,6 +266,41 @@ class ClientTests(unittest.TestCase):
                     self.run_events(start, stop, finish())
                 self.assertEqual(self.events, [])
 
+    def test_subagent_start_is_thread_scoped_but_identifies_the_child_turn(self):
+        started = dict(method="turn/started", params=dict(threadId="child", turn=dict(id="child-turn")))
+        trace = self.child()
+        self.assertEqual([event["params"]["run"]["scope"] for event in trace[:-1]],
+                         ["thread", "thread", "turn", "turn"])
+        self.run_events(launch(), started, *trace, *self.hook(), finish())
+        self.assertEqual(self.events[1], dict(kind="stop", agent="child", turn="child-turn",
+                                              parent=False, marker="a" * 32))
+        for index, wrong_scope in enumerate(("turn", "turn", "thread", "thread")):
+            with self.subTest(index=index):
+                invalid = self.child()
+                invalid[index]["params"]["run"]["scope"] = wrong_scope
+                with self.assertRaisesRegex(ValueError, "subagent"):
+                    self.run_events(launch(), started, *invalid, *self.hook(), finish())
+                self.assertEqual([event["kind"] for event in self.events], ["launch"])
+
+    def test_thread_scope_does_not_authorize_another_owner_or_turn(self):
+        for owner, turn, reason in (("parent", "turn", "поток обработчика"), ("child", None, "идентификатора"),
+                                    ("child", "", "идентификатора"), ("child", "old", "другого хода")):
+            with self.subTest(owner=owner, turn=turn):
+                start = self.hook("subagentStart", owner, turn)
+                stop = self.hook("subagentStop", "child", "child-turn")
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.run_events(launch(), *start, *stop, finish("child", "child-turn"), *self.hook(), finish())
+                self.assertEqual([event["kind"] for event in self.events], ["launch"])
+
+    def test_bad_start_cannot_be_completed_by_a_good_stop(self):
+        for status in ("blocked", "failed"):
+            with self.subTest(status=status):
+                start = self.hook("subagentStart", "child", "child-turn", status=status)
+                with self.assertRaises(ValueError):
+                    self.run_events(launch(), *start, *self.hook("subagentStop", "child", "child-turn"),
+                                    finish("child", "child-turn"), *self.hook(), finish())
+                self.assertEqual([event["kind"] for event in self.events], ["launch"])
+
     def test_child_completion_needs_a_launch_start_stop_and_matching_turn(self):
         for role in ("worker", "explorer", "default", "timmy_tester", "timmy_architect", "timmy_reviewer"):
             start = self.hook("subagentStart", role, "child-turn")
@@ -288,7 +331,7 @@ class ClientTests(unittest.TestCase):
         for turn in ("child-turn", "new-turn"):
             resumed = dict(method="turn/started", params=dict(threadId="child", turn=dict(id=turn)))
             first = self.child()
-            second = self.child(turn=turn, marker="b" * 32)
+            second = self.child_stop("child", turn, "b" * 32)
             for after_stop in (False, True):
                 with self.subTest(turn=turn, launch_after_stop=after_stop):
                     trace = [*second, launch()] if after_stop else [launch(), *second]
@@ -308,9 +351,54 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.run_events(*trace, *self.hook(), finish())
             self.assertEqual(self.events[-1], dict(kind="resume", agent="child", turn=turn, parent=False))
-            self.run_events(*trace, *self.child(turn=turn, marker="b" * 32), *self.hook(), finish())
+            self.run_events(*trace, *self.child_stop("child", turn, "b" * 32), *self.hook(), finish())
             self.assertEqual([e["kind"] for e in self.events], ["launch", "stop", "resume", "stop", "stop"])
             self.assertEqual(self.events[-2]["marker"], "b" * 32)
+            with self.assertRaisesRegex(ValueError, "subagentStart"):
+                self.run_events(*trace, *self.child(turn=turn, marker="b" * 32), *self.hook(), finish())
+            self.assertFalse(any(event.get("parent") for event in self.events))
+
+    def test_resuming_a_reviewer_starts_a_turn_but_not_a_new_thread(self):
+        self.assert_resumed_review("again")
+
+    def test_confirmed_resume_can_reuse_a_turn_id_with_a_new_verdict(self):
+        self.assert_resumed_review("first")
+
+    def assert_resumed_review(self, resumed):
+        def trace():
+            role = "timmy_reviewer"
+            agent, call = self.review_call("[review]", role)
+            yield launch(agent)
+            yield from self.review_turn(agent, role, "first", "Unclear", call=call)
+            yield from self.review_turn(agent, role, resumed, "PASS", delivery="new-stop")
+            self.assertEqual(self.status()["initial"], 1)
+            yield from self.review("[review]", "timmy_architect", "PASS")
+            yield from self.pair("[final-review]")
+            yield from self.stop()
+            yield finish()
+
+        self.assertEqual(self.run_review(trace())["status"], "REVIEWED")
+        self.assertTrue(self.status()["parent_confirmed"])
+
+    def test_confirmed_resume_with_same_id_cannot_erase_an_objection(self):
+        def trace():
+            role = "timmy_reviewer"
+            agent, call = self.review_call("[review]", role)
+            yield launch(agent)
+            yield from self.review_turn(agent, role, "first", "CHANGES\nMissing test", call=call)
+            yield from self.review_turn(agent, role, "first", "PASS", delivery="new-stop")
+            yield from self.review("[review]", "timmy_architect", "PASS")
+
+        self.assert_rejection(trace(), "замечаниями")
+        self.assertEqual(self.status()["initial"], 0)
+
+    def test_child_stop_alone_cannot_resume_a_completed_thread(self):
+        for turn in ("child-turn", "new-turn"):
+            with self.subTest(turn=turn):
+                stop = self.hook("subagentStop", "child", turn, "b" * 32)
+                with self.assertRaisesRegex(ValueError, "turn/started"):
+                    self.run_events(launch(), *self.child(), *stop, finish("child", turn), *self.hook(), finish())
+                self.assertEqual([e["kind"] for e in self.events], ["launch", "stop", "resume"])
 
     def test_check_directory_parent_and_every_loaded_child_until_publication(self):
         names = [dict(cwds=[str(self.root)]), dict(threadId="parent"), dict(threadId="child")]
@@ -330,6 +418,18 @@ class ClientTests(unittest.TestCase):
         self.run_events(launch(), *self.child(), *self.hook(), finish())
         for target in names:
             self.assertGreaterEqual(self.queries.count(target), 2)
+
+    def test_unload_queued_during_final_listing_skips_only_that_child(self):
+        def listing(params):
+            if params == dict(threadId="parent") and self.queries.count(params) == 3:
+                self.notifications.append(thread_status("child", "notLoaded"))
+            if params == dict(threadId="child") and self.queries.count(params) == 3:
+                raise ValueError("thread not found")
+            return self.response
+
+        self.run_events(launch(), *self.child(), *self.hook(), finish(), listing=listing)
+        self.assertTrue(self.events[-1]["parent"])
+        self.assertEqual(self.queries.count(dict(threadId="child")), 2)
 
     def test_handler_change_after_child_approval_prevents_parent_confirmation(self):
         for owner in ("child", "parent", None):
@@ -353,6 +453,42 @@ class ClientTests(unittest.TestCase):
                 self.run_events(*trace, *self.hook(), finish())
             self.assertFalse([e for e in self.events if e.get("parent")])
         self.run_events(launch(), *self.child(), closed, *self.hook(), finish())
+        self.assertTrue(self.events[-1]["parent"])
+
+    def test_fourth_launch_can_evict_the_first_reviewer_without_thread_closed(self):
+        evicted = "review_timmy_reviewer"
+        unloaded = False
+
+        def listing(params):
+            if unloaded and params.get("threadId") == evicted:
+                raise ValueError("thread not found")
+            return self.response
+
+        def trace():
+            nonlocal unloaded
+            yield from self.pair("[review]")
+            yield from self.review("[final-review]", "timmy_reviewer", "PASS")
+            unloaded = True
+            yield thread_status(evicted, "notLoaded")
+            yield from self.review("[final-review]", "timmy_architect", "PASS")
+            yield from self.stop()
+            yield finish()
+
+        self.assertEqual(self.run_review(trace(), listing=listing)["status"], "REVIEWED")
+        self.assertTrue(self.status()["parent_confirmed"])
+        self.assertEqual((self.status()["initial"], self.status()["final"]), (2, 2))
+
+    def test_not_loaded_neither_proves_a_stop_nor_permits_a_reload(self):
+        unloaded = thread_status("child", "notLoaded")
+        closed = dict(method="thread/closed", params=dict(threadId="child"))
+        for trace in ([thread_status("parent", "notLoaded")], [unloaded],
+                      [launch(), *self.child()[:-1], unloaded, finish("child", "child-turn")],
+                      [launch(), *self.child(), unloaded, thread_status("child", "active")]):
+            with self.subTest(trace=trace):
+                with self.assertRaises(ValueError):
+                    self.run_events(*trace, *self.hook(), finish())
+                self.assertFalse(any(e.get("parent") for e in self.events))
+        self.run_events(launch(), *self.child(), unloaded, closed, *self.hook(), finish())
         self.assertTrue(self.events[-1]["parent"])
 
     def test_loaded_threads_must_belong_to_this_session_and_load_only_once(self):
@@ -386,7 +522,7 @@ class ClientTests(unittest.TestCase):
     def status(self):
         return review_status(self.directory, self.session)
 
-    def run_review(self, events, *, answer=None):
+    def run_review(self, events, *, answer=None, listing=None):
         self.root.mkdir()
         profile = self.directory / "profile.json"
         profile.write_bytes(canonical([dict(root=str(self.root), required_tests=["trial"], managed=True)]))
@@ -397,7 +533,7 @@ class ClientTests(unittest.TestCase):
             yield from self.hook("userPromptSubmit")
             yield from events
 
-        server = AppServer(lambda params: self.response, stream=trace())
+        server = AppServer(listing or (lambda params: self.response), stream=trace())
         with patch("gate.client.subprocess") as process:
             process.Popen.return_value.stdin = server.stdin
             process.Popen.return_value.stdout = server.stdout
@@ -417,10 +553,12 @@ class ClientTests(unittest.TestCase):
 
     def review_turn(self, agent, role, turn, *deliveries, call=None, delivery="stop"):
         child = dict(agent_id=agent, agent_type=role, turn_id=turn)
-        self.send("SubagentStart", **child)
-        yield from self.hook("subagentStart", agent, turn)
         if call:
+            self.send("SubagentStart", **child)
+            yield from self.hook("subagentStart", agent, turn)
             self.send("PostToolUse", **call, tool_response={"task_name": "/team/" + agent})
+        else:
+            yield dict(method="turn/started", params=dict(threadId=agent, turn=dict(id=turn)))
         for message in deliveries:
             stop = self.send("SubagentStop", **child, last_assistant_message=message, hook_run_id=delivery)
             marker = stop.get("systemMessage", "").removeprefix("timmy-stop/1 ")
@@ -921,6 +1059,22 @@ class ClientTests(unittest.TestCase):
 
         self.assertEqual(self.run_review(trace())["status"], "REVIEWED")
 
+    def test_repeated_subagent_start_cannot_replace_the_start_of_a_resumed_turn(self):
+        def trace():
+            for event in self.delayed_review("[final-review]", "Unclear"):
+                if event["method"] == "turn/started":
+                    agent = event["params"]["threadId"]
+                    self.send("SubagentStart", agent_id=agent, agent_type="timmy_reviewer", turn_id="resumed")
+                    yield from self.hook("subagentStart", agent, "resumed")
+                else:
+                    yield event
+            yield from self.stop()
+            yield finish()
+
+        with self.assertRaisesRegex(ValueError, "turn/started"):
+            self.run_review(trace())
+        self.assertFalse(self.status()["parent_confirmed"])
+
     def test_client_confirms_reminder_limit(self):
         def trace():
             yield from self.pair("[review]")
@@ -980,6 +1134,14 @@ class ClientTests(unittest.TestCase):
             first, second = ({"root": str(root / name)} for name in ("one", "two"))
             self.assertEqual(select_project([first, second], root / "two" / "src"), second)
             self.assertIsNone(select_project([first, second], root))
+            (root / "one").mkdir()
+            alias = root / "ONE"
+            if alias.exists() and alias.samefile(root / "one"):
+                self.assertEqual(select_project([first], alias / "new"), first)
+                with self.assertRaises(ValueError):
+                    select_project([first, {"root": str(alias / "new")}], root)
+            else:
+                self.assertIsNone(select_project([first], alias / "new"))
             for other in (first, {"root": str(root / "one" / "src")}):
                 with self.assertRaises(ValueError):
                     select_project([first, other], root)

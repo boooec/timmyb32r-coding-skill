@@ -439,7 +439,8 @@ class ReviewSession:
         self.assignments.append(entry)
         self.outcome.clear()
 
-    def response(self, call, parent, role, agent, *, failed=False, origin="", observation_only=False, fingerprint=""):
+    def response(self, call, parent, role, agent, *, failed=False, origin="", observation_only=False,
+                 fingerprint="", name_only=False):
         if call:
             entry = next((a for a in self.assignments if a.call == call), None)
         elif fingerprint and (agent or failed):
@@ -473,7 +474,22 @@ class ReviewSession:
                 return
             if entry.cancelled and not was_cancelled:
                 self.cancel(entry)
+        elif name_only and call and not entry.client:
+            entry.name_only = True
         return True
+
+    def unresolved_launches(self):
+        reviewers = [a for a in self.assignments if a.name_only and not (a.expected or a.failed or a.client)]
+        workers = [w for w in self.workers.launches
+                   if w.receipt == "ACCEPTED" and not (w.agent or w.run)]
+        # A reminder can change self.turn while the original receipt is still in flight.
+        return {(a.parent, a.call): a for a in reviewers + workers if a.call and a.parent}
+
+    def resolve_launch(self, launch, agent):
+        if isinstance(launch, Assignment):
+            self.response(launch.call, launch.parent, launch.role, agent)
+        elif self._owner(agent) or not self.workers.confirm(launch, "", launch.parent, agent):
+            self.fail("Исполнитель не совпадает с запущенным агентом.")
 
     def close_targets(self, agent):
         """A close can precede both the start and the launch receipt, never the request to launch."""

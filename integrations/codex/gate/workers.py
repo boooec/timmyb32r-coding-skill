@@ -228,6 +228,8 @@ class Workers:
             return False
         self.record_identity(agent, launch.role)
         launch.expected = agent
+        if not launch.run:
+            launch.agent = agent
         return True
 
     def response(self, launch, role, owner, call, agent, origin, failed):

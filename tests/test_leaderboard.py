@@ -168,8 +168,8 @@ class PublishedRankingTests(unittest.TestCase):
         benchmark = ROOT / "benchmark"
         page = render(results(), benchmark)
         self.assertEqual(
-            re.findall('data-profile="(.*?)"', page),
-            ["timmy", "ecc", "api", "ousterhout", "matt", "vanilla"],
+            re.findall('data-profile="(.*?)"', page.split("</footer>", 1)[0]),
+            ["ousterhout", "vanilla", "timmy", "matt", "api", "ecc"],
         )
         current = page.split("</footer>", 1)[0]
         self.assertEqual(
@@ -178,6 +178,24 @@ class PublishedRankingTests(unittest.TestCase):
         self.assertEqual(current.count('class="entrant">Timmy'), 1)
         self.assertNotIn("Short", current)
         for phrase in (
+            "48 attempts",
+            "48 попыток",
+            "91.67",
+            "91,67",
+            "90,62",
+            "83,33",
+            "6/8",
+            "8/8",
+            "374/376",
+            "375/376",
+            "try09/report.md",
+            "try09/scores.json",
+            "строгий",
+            "strict",
+        ):
+            self.assertIn(phrase, current)
+        for phrase in (
+            "Try 08",
             "144 attempts",
             "144 попытки",
             "81.60",
@@ -187,11 +205,6 @@ class PublishedRankingTests(unittest.TestCase):
             "8/24",
             "try08/report.md",
             "try08/scores.json",
-            "строгий",
-            "strict",
-        ):
-            self.assertIn(phrase, current)
-        for phrase in (
             "Try 05",
             "91.88",
             "91,88",
@@ -207,8 +220,35 @@ class PublishedRankingTests(unittest.TestCase):
             "92.61",
         ):
             self.assertIn(phrase, page)
+        self.assertLess(page.index("Try 09"), page.index("Try 08"))
         self.assertLess(page.index("Try 08"), page.index("Try 05"))
+        for profile, score in (("ousterhout", "91.67"), ("vanilla", "91.26"), ("timmy", "90.62"),
+                               ("matt", "90.26"), ("api", "89.37"), ("ecc", "83.48")):
+            row = current.split(f'data-profile="{profile}"', 1)[1].split("</summary>", 1)[0]
+            self.assertIn(score, row)
+            self.assertIn(score.replace(".", ","), row)
         self.assertLess(page.index("Try 05"), page.index("Try 04"))
+
+    def test_try09_requires_complete_scores_and_exact_gate_modes(self):
+        import json
+        import tempfile
+
+        check = runpy.run_path(str(ROOT / "tools/leaderboard.py"))["try09_scores"]
+        data = json.loads((ROOT / "benchmark/try09/scores.json").read_text())
+        rows = data["rows"]
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "scores.json"
+            for bad_rows in (rows[1:], rows + rows[:1], *(
+                    [dict(rows[0], **change), *rows[1:]]
+                    for change in ({"total": 0}, {"passed": 0}, {"cases": 1},
+                                   {"admitted": False}, {"own": "false"}))):
+                path.write_text(json.dumps(dict(data, rows=bad_rows)))
+                with self.assertRaises(ValueError):
+                    check(path)
+            data["manifest"]["modes"]["vanilla"] = "strict"
+            path.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                check(path)
 
     def test_try08_requires_complete_scores_and_exact_gate_modes(self):
         import json

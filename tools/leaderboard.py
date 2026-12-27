@@ -481,6 +481,37 @@ SCB_TASKS = {
 }
 
 
+def check_scb_score(row):
+    if (row["cases"] != SCB_TASKS[row["task"]] or type(row["passed"]) is not int
+            or not 0 <= row["passed"] <= row["cases"] or type(row["own"]) is not bool
+            or (not row["own"] and row["tests"] != 0)):
+        raise ValueError("Check SlopCodeBench outcomes")
+    check_score(row)
+    if abs(row["correctness"] - 100 * row["passed"] / row["cases"]) > 1e-8:
+        raise ValueError("Inconsistent SlopCodeBench correctness")
+
+
+def try09_scores(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    manifest = data["manifest"]
+    modes = {key: "strict" if key == "timmy" else "off" for key in SCB_PROFILES}
+    if (manifest["modes"] != modes or manifest["repeats"] != 1
+            or manifest["model"] != "gpt-6.2-sol" or manifest["effort"] != "medium"):
+        raise ValueError("Check Try 09 conditions")
+    expected = set(product(SCB_PROFILES, SCB_TASKS))
+    entries = {key: [] for key in SCB_PROFILES}
+    for row in data["rows"]:
+        slot = row["arm"], row["task"]
+        if slot not in expected or row["admitted"] is not True:
+            raise ValueError(f"Unexpected, blocked or repeated Try 09 attempt: {slot}")
+        expected.remove(slot)
+        check_scb_score(row)
+        entries[row["arm"]].append(row)
+    if expected:
+        raise ValueError("Incomplete Try 09")
+    return entries
+
+
 def try08_scores(path):
     data = json.loads(path.read_text(encoding="utf-8"))
     manifest = data["manifest"]
@@ -496,14 +527,10 @@ def try08_scores(path):
         if type(repeat) is not int or slot not in expected:
             raise ValueError(f"Unexpected or repeated Try 08 attempt: {slot}")
         expected.remove(slot)
-        if (row["compiled"] is not True or row["cases"] != SCB_TASKS[task]
-                or type(row["passed"]) is not int or not 0 <= row["passed"] <= row["cases"]
-                or row["test"] not in ("ok", "caught")
-                or (row["test"] != "ok" and row["tests"] != 0)):
+        if row["compiled"] is not True or row["test"] not in ("ok", "caught"):
             raise ValueError("Check Try 08 outcomes")
-        if abs(row["correctness"] - 100 * row["passed"] / row["cases"]) > 1e-8:
-            raise ValueError("Inconsistent Try 08 correctness")
-        check_score(row)
+        row["own"] = row["test"] == "ok"
+        check_scb_score(row)
         entries[key].append(row)
     if expected:
         raise ValueError("Incomplete Try 08")
@@ -516,7 +543,11 @@ def scb_row(rank, key, total, rows):
     tasks = [(task[4:].replace("-", "_"), number(mean(row["total"] for row in rows if row["task"] == task)))
              for task in SCB_TASKS]
     green = sum(row["passed"] == row["cases"] for row in rows)
-    own = sum(row["test"] == "ok" for row in rows)
+    own = sum(row["own"] for row in rows)
+    passed = sum(row["passed"] for row in rows)
+    cases = sum(row["cases"] for row in rows)
+    tasks_heading = label("Score by task", "Балл по задачам") if len(rows) == len(SCB_TASKS) else label(
+        "Mean score by task", "Средний балл по задачам")
     return f"""<details class="result" data-profile="{key}">
 <summary><span class="place">{rank:02}</span><span class="entrant">{SCB_PROFILES[key]}</span>
 <span class="meter" aria-hidden="true"><span style="width:{total}%"></span></span>
@@ -528,29 +559,32 @@ def scb_row(rank, key, total, rows):
 <div class="breakdown"><div class="run">
 <h3>{label("Scores by criterion", "Баллы по критериям")}</h3>
 {measures((label(*CRITERIA[axis]), value) for axis, value in axes.items())}
-<h3>{label("Mean score by task", "Средний балл по задачам")}</h3>{measures(tasks)}</div></div>
+<p>{label("External checks passed", "Пройдено внешних проверок")} {passed}/{cases}</p>
+<h3>{tasks_heading}</h3>{measures(tasks)}</div></div>
 </details>"""
 
 
-def latest(benchmark):
-    entries = try08_scores(benchmark / "try08/scores.json")
+def scb_table(entries):
     totals = {key: mean(row["total"] for row in rows) for key, rows in entries.items()}
     keys = sorted(entries, key=totals.get, reverse=True)
     rows = "".join(scb_row(i, key, totals[key], entries[key]) for i, key in enumerate(keys, 1))
-    return f"""<header>
-<div class="kicker">Try 08 · SlopCodeBench · gpt-6.2-sol · medium</div>
-<h1>{label("Skill leaderboard", "Рейтинг скиллов")}</h1>
+    return f"""<div class="standings" style="margin-top:24px">
+<div class="columns"><span>#</span><span>{label("Profile", "Профиль")}</span>
+<span>{label("Score / 100", "Балл / 100")}</span>
+<span>{label("Design and passing test suites", "Дизайн и прошедшие наборы тестов")}</span></div>{rows}</div>"""
+
+
+def try08(benchmark):
+    entries = try08_scores(benchmark / "try08/scores.json")
+    return f"""<details class="run" data-trial="08">
+<summary style="cursor:pointer;font-weight:650">Try 08 · SlopCodeBench · gpt-6.2-sol · medium</summary>
 <p>{label(
         "Eight Python tasks, three attempts each. Only Timmy received strict Quality Gate feedback. "
         "All profiles had one revision. Test counts show how many solutions passed each full suite.",
         "Восемь задач на Python, по три попытки. Только у Timmy работал строгий Quality Gate с обратной связью. "
         "У всех была одна доработка. Счётчики показывают, сколько решений прошли весь набор тестов.",
     )}</p>
-</header>
-<div class="standings" style="margin-top:24px">
-<div class="columns"><span>#</span><span>{label("Profile", "Профиль")}</span>
-<span>{label("Score / 100", "Балл / 100")}</span>
-<span>{label("Design and passing test suites", "Дизайн и прошедшие наборы тестов")}</span></div>{rows}</div>
+{scb_table(entries)}
 <footer>
 <p>{label(
         "The Ousterhout profile draws on his Stanford lectures. Removing circuit_eval would put ECC first.",
@@ -559,9 +593,31 @@ def latest(benchmark):
 <a href="{TRIALS}/try08/report.md">{label("Analysis (RU)", "Разбор")} ↗</a>
 <a href="{TRIALS}/try08/scores.json">{label("144 attempts", "144 попытки")} ↗</a>
 </footer>
+</details>"""
+
+
+def latest(benchmark):
+    entries = try09_scores(benchmark / "try09/scores.json")
+    return f"""<header>
+<div class="kicker">Try 09 · SlopCodeBench · gpt-6.2-sol · medium</div>
+<h1>{label("Skill leaderboard", "Рейтинг скиллов")}</h1>
+<p>{label(
+        "Eight Python tasks, one attempt per profile per task. Only Timmy received strict Quality Gate feedback. "
+        "Other profiles revised each solution once. Scores average the eight tasks equally. "
+        "Test counts show how many solutions passed each full suite.",
+        "Каждый профиль решал восемь задач на Python по одному разу. Только у Timmy работал строгий "
+        "Quality Gate с обратной связью. Остальные профили дорабатывали каждое решение один раз. "
+        "Все задачи имеют одинаковый вес. Счётчики показывают, сколько решений прошли весь набор тестов.",
+    )}</p>
+</header>
+{scb_table(entries)}
+<footer>
+<a href="{TRIALS}/try09/report.md">{label("Analysis (RU)", "Разбор")} ↗</a>
+<a href="{TRIALS}/try09/scores.json">{label("48 attempts", "48 попыток")} ↗</a>
+</footer>
 <h2>{label("Earlier trials", "Предыдущие серии")}</h2>
-<p>{label("The earlier trials used different tasks.", "В предыдущих сериях были другие задачи.")}</p>
-{try05(benchmark)}{archive(benchmark)}"""
+<p>{label("Tasks and scoring varied between trials.", "Задания и правила оценки менялись от серии к серии.")}</p>
+{try08(benchmark)}{try05(benchmark)}{archive(benchmark)}"""
 
 
 def render_leaderboard(data, benchmark=None):

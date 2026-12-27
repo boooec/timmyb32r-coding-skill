@@ -60,6 +60,12 @@ class Operation:
     phase: str = "PENDING"
     process: str = ""
     inspection: str = ""
+    # A reported gap can outlive its request. It still blocks approval.
+    reported: bool = False
+
+    @property
+    def blocks_answer(self):
+        return self.phase == "RUNNING" or (self.phase == "PENDING" and not self.reported)
 
     def report(self, running, process, exited):
         if self.phase == "FINISHED":
@@ -228,6 +234,10 @@ class ReviewSession:
         offers = {role: "" for role in self.retry_offers}
         issued = self.workers.reset()
         operations = {key: item for key, item in self.operations.items() if item.phase != "FINISHED"}
+        if self.closed and not self.gate:
+            for item in operations.values():
+                if item.phase == "PENDING" and not item.run:
+                    item.reported = True
         confirmations = {
             agent: stops for agent, stops in self.pending.items()
             if agent and (agent in self.workers.agents or any(a.knows(agent) for a in pending))
@@ -782,7 +792,9 @@ class ReviewSession:
 
     @property
     def question(self):
-        if not self.skip or self.requested or self.writing or self.workers.missing or self.awaiting_client:
+        if not self.skip or self.requested or self.workers.missing or self.awaiting_client:
+            return False
+        if (self.gate and self.writing) or any(item.blocks_answer for item in self.operations.values()):
             return False
         # A known read-only reviewer can finish the previous request while the author answers.
         return all(not a.running or (a.scope == "previous_request" and a.known_reader)

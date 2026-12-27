@@ -1329,6 +1329,80 @@ class DeliveryTests(unittest.TestCase):
                 trace.complete_pair(FINAL)
                 self.assertEqual(trace.send("Stop"), {})
 
+    def test_desktop_dispute_ends_wait_for_missing_post_without_approving(self):
+        trace = self.trace
+        trace.complete_pair(INITIAL)
+        trace.complete_pair(FINAL)
+        self.assertEqual(trace.send("Stop", hook_run_id="verified"), {})
+        for name in ("first", "second"):
+            trace.send("PreToolUse", tool_name="Bash", tool_use_id=name,
+                       tool_input={"command": "make check"})
+        for repeat in range(2):
+            stop = trace.send("Stop", hook_run_id=f"stop-{repeat}", stop_hook_active=bool(repeat),
+                              last_assistant_message="DISPUTED\nНет результата команды.")
+            self.assertNotIn("decision", stop)
+            self.assertIn("PostToolUse", stop["systemMessage"])
+        status = review_status(trace.directory, digest(trace.root["session_id"]))
+        self.assertEqual(status["completion"], "BLOCKED")
+        self.assertTrue(status["busy"])
+        trace.send("PostToolUse", tool_name="Bash", tool_use_id="first", tool_response={"exit_code": 0})
+        self.assertEqual(trace.send("Stop"), stop)
+        self.assertNotEqual(review_status(trace.directory, digest(trace.root["session_id"]))["completion"], "PASS")
+
+    def test_desktop_refresh_uses_the_same_wait_instruction_as_stop(self):
+        trace = self.trace
+        request = dict(prompt="task", hook_run_id="request")
+        trace.send("UserPromptSubmit", **request)
+        call = dict(tool_name="Bash", tool_use_id="job", tool_input={"command": "make check"})
+        trace.send("PreToolUse", **call)
+        for event, fields in (("UserPromptSubmit", request), ("SessionStart", {"source": "compact"})):
+            with self.subTest(event=event):
+                message = trace.send(event, **fields)["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("PostToolUse", message)
+                self.assertNotIn("spawn_agent", message)
+        trace.send("PostToolUse", **call, tool_response={"exit_code": 0})
+        message = trace.send("SessionStart", source="compact")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("spawn_agent", message)
+
+    def test_desktop_wait_does_not_request_review_until_the_original_post_arrives(self):
+        trace = self.trace
+        call = dict(tool_name="Bash", tool_use_id="build", tool_input={"command": "make check"})
+        trace.send("PreToolUse", **call)
+        wait = trace.send("Stop", hook_run_id="wait")
+        self.assertEqual(wait["decision"], "block")
+        self.assertIn("PostToolUse", wait["reason"])
+        self.assertNotIn("spawn_agent", wait["reason"])
+        trace.root["turn_id"] = "resume"
+        prompt = f'<hook_prompt hook_run_id="stop:7:path">{wait["reason"]}</hook_prompt>'
+        context = trace.send("UserPromptSubmit", prompt=prompt)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("PostToolUse", context)
+        self.assertNotIn("spawn_agent", context)
+        trace.send("PostToolUse", **call, tool_response={"exit_code": 0})
+        self.assertIn("PostToolUse", trace.denied_launch(REVIEWER, INITIAL))
+        trace.send("PostToolUse", **call, turn_id="turn-1", tool_response={"exit_code": 0})
+        self.assertIn("spawn_agent", trace.send("Stop", hook_run_id="ready")["reason"])
+        trace.complete_pair(INITIAL)
+        self.assertIn(FINAL, trace.send("Stop", hook_run_id="next")["reason"])
+        trace.complete_pair(FINAL)
+        self.assertEqual(trace.send("Stop", hook_run_id="done"), {})
+        self.assertEqual(trace.send("Stop", hook_run_id="done"), {})
+
+    def test_pending_post_cannot_consume_the_answer_to_a_later_question(self):
+        trace = self.trace
+        trace.send("PreToolUse", tool_name="Bash", tool_use_id="old", tool_input={"command": "make check"})
+        stop = trace.send("Stop", last_assistant_message="DISPUTED\nНет результата команды.")
+        self.assertIn("PostToolUse", stop["systemMessage"])
+        trace.root["turn_id"] = "question"
+        trace.send("UserPromptSubmit", prompt="Сколько осталось?")
+        self.assertEqual(trace.send("Stop", last_assistant_message="Жду результат команды."), {})
+        self.assertIn("PostToolUse", trace.denied_launch(REVIEWER, INITIAL))
+        self.assertNotEqual(review_status(trace.directory, digest(trace.root["session_id"]))["completion"], "PASS")
+        trace.send("PostToolUse", tool_name="Bash", tool_use_id="old", turn_id="turn-1",
+                   tool_input={"command": "make check"}, tool_response={"exit_code": 0})
+        trace.complete_pair(INITIAL)
+        trace.complete_pair(FINAL)
+        self.assertEqual(trace.send("Stop"), {})
+
     def test_lost_write_result_blocks_review_until_matching_post(self):
         trace = self.trace
         patch = dict(tool_name="apply_patch", tool_use_id="editing")

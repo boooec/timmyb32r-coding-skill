@@ -163,33 +163,41 @@ class LeaderboardTests(unittest.TestCase):
                     render(data)
 
 
-class IndexReleaseTests(unittest.TestCase):
+class PublishedRankingTests(unittest.TestCase):
     def test_latest_scores_and_history_are_visible_in_both_languages(self):
         benchmark = ROOT / "benchmark"
         page = render(results(), benchmark)
         self.assertEqual(
             re.findall('data-profile="(.*?)"', page),
-            ["index", "api", "vanilla"],
+            ["timmy", "ecc", "api", "ousterhout", "matt", "vanilla"],
         )
         current = page.split("</footer>", 1)[0]
         self.assertEqual(
-            re.findall('class="place">(.*?)<', current), ["01", "02", "03"]
+            re.findall('class="place">(.*?)<', current), ["01", "02", "03", "04", "05", "06"]
         )
         self.assertEqual(current.count('class="entrant">Timmy'), 1)
         self.assertNotIn("Short", current)
         for phrase in (
-            "72 solutions",
-            "72 решения",
-            "96 attempts",
-            "96 попыток",
+            "144 attempts",
+            "144 попытки",
+            "81.60",
+            "81,60",
+            "89,58",
+            "6/24",
+            "8/24",
+            "try08/report.md",
+            "try08/scores.json",
+            "строгий",
+            "strict",
+        ):
+            self.assertIn(phrase, current)
+        for phrase in (
+            "Try 05",
             "91.88",
             "91,88",
             "23/24",
             "Index preferred 13",
             "Index выбрали 13",
-        ):
-            self.assertIn(phrase, current)
-        for phrase in (
             "Try 04",
             "Try 03",
             "Try 02",
@@ -199,13 +207,38 @@ class IndexReleaseTests(unittest.TestCase):
             "92.61",
         ):
             self.assertIn(phrase, page)
+        self.assertLess(page.index("Try 08"), page.index("Try 05"))
         self.assertLess(page.index("Try 05"), page.index("Try 04"))
+
+    def test_try08_requires_complete_scores_and_exact_gate_modes(self):
+        import json
+        import tempfile
+
+        check = runpy.run_path(str(ROOT / "tools/leaderboard.py"))["try08_scores"]
+        data = json.loads((ROOT / "benchmark/try08/scores.json").read_text())
+        rows = data["rows"]
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "scores.json"
+            for bad_rows in (
+                rows[1:],
+                rows + rows[:1],
+                [dict(rows[0], total=0), *rows[1:]],
+                [dict(rows[0], passed=0), *rows[1:]],
+                [dict(rows[0], cases=1), *rows[1:]],
+            ):
+                path.write_text(json.dumps(dict(data, rows=bad_rows)))
+                with self.assertRaises(ValueError):
+                    check(path)
+            data["manifest"]["profile_modes"]["vanilla"] = "strict"
+            path.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                check(path)
 
     def test_holdout_requires_every_attempt_once_and_recomputes_totals(self):
         import json
         import tempfile
 
-        check = runpy.run_path(str(ROOT / "tools/leaderboard.py"))["latest_scores"]
+        check = runpy.run_path(str(ROOT / "tools/leaderboard.py"))["try05_scores"]
         rows = json.loads((ROOT / "benchmark/try05/scores.json").read_text())
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "scores.json"

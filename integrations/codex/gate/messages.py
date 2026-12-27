@@ -60,8 +60,8 @@ FOLLOWUP = {
 }
 
 
-def followup(phase, rejected_rounds):
-    message = FOLLOWUP[phase]
+def review_budget(rejected_rounds):
+    message = ""
     if rejected_rounds:
         message += f" Отклонённых пар в задаче — {rejected_rounds}."
     if rejected_rounds >= 2:
@@ -69,6 +69,10 @@ def followup(phase, rejected_rounds):
     if rejected_rounds >= 3:
         message += " Не расширяй код. При блокере проверь более узкий вариант либо заверши с DISPUTED."
     return message
+
+
+def followup(phase, rejected_rounds):
+    return FOLLOWUP[phase] + review_budget(rejected_rounds)
 
 
 REVIEW_INSTRUCTIONS = (

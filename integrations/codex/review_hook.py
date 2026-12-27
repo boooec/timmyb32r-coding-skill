@@ -16,7 +16,7 @@ from gate import contracts, snapshot
 from gate.hook import CLIENT_ERROR, Hook, TESTER, tool_failed
 from gate.launch_history import rejected_spawns, spawn_refused, started_agents, task_name_used
 from gate.messages import (CHECK_INSTRUCTIONS, ROLE_INSTRUCTIONS, START, TASK_PREFIX, followup,
-                           assignment_marker, context, deny, matches_phase, retry_marker)
+                           assignment_marker, context, deny, matches_phase, retry_marker, review_budget)
 from gate.persistence import review_status, update_session
 from gate.progress import review_checks
 from gate.session import DISPUTE_MESSAGE, ROLES, UNVERIFIED, Observation, StopDecision, digest
@@ -182,14 +182,7 @@ class Hooks:
             return self.instructions("UserPromptSubmit") if session.turn == turn else {}
         reminder = _hashed(_continuation(prompt))
         if session.resume_prompt(cwd, turn, reminder):
-            if session.disputed or session.closed:
-                return context("UserPromptSubmit", DISPUTE_MESSAGE if session.disputed else session.closed)
-            message = followup(session.phase, session.rejected_rounds)
-            if session.skip and not session.requested:
-                message = session.missing() or START
-            if session.gate:
-                message += " " + self.hook.instruction(session.gate)
-            return context("UserPromptSubmit", message)
+            return self.instructions("UserPromptSubmit", continuing=True)
         if session.gate:
             self.hook.close(session.gate)
         gate = self.hook.open(event["cwd"], prompt)
@@ -198,16 +191,29 @@ class Hooks:
         session.turn = turn
         return self.instructions("UserPromptSubmit")
 
-    def instructions(self, name):
+    def instructions(self, name, *, continuing=False):
         session = self.session
-        message = START if session.skip and not session.requested else followup(session.phase, session.rejected_rounds)
-        if session.inherited_budget and not session.requested:
+        if session.disputed or session.closed:
+            return context(name, DISPUTE_MESSAGE if session.disputed else session.closed)
+        message = self.author_message(session.missing() if continuing else "")
+        if not continuing and session.inherited_budget and not session.requested:
             message += (f" В незавершённой задаче отклонено пар — {session.rejected_rounds}. "
                         "При продолжении сохрани счёт. Только для новой задачи дай первому агенту "
                         "первой пары имя с префиксом review_new_.")
         if session.gate:
             message += " " + self.hook.instruction(session.gate)
-        return context(name, session.closed or message)
+        return context(name, message)
+
+    def author_message(self, problem="", *, stopping=False):
+        session = self.session
+        if session.writing and not session.question:
+            return (f"{session.missing()} Дождись результата команды. Если он недоступен, "
+                    "заверши с DISPUTED и сообщи, что осталось непроверенным."
+                    + review_budget(session.rejected_rounds))
+        if session.skip and not session.requested:
+            return problem or ("Дождись завершения исполнителей." if stopping else START)
+        message = followup(session.phase, session.rejected_rounds)
+        return f"{message} {problem}" if stopping and problem else message
 
     def launch(self, args, call, fingerprint):
         session = self.session
@@ -636,7 +642,7 @@ class Hooks:
         if session.skip:
             session.skip = False
             if not agent and not role:
-                return context(event["hook_event_name"], followup(session.phase, session.rejected_rounds))
+                return self.instructions(event["hook_event_name"])
         return {}
 
     def worker_response(self, event, owner, call, target):
@@ -850,9 +856,13 @@ class Hooks:
             session.requested = True
         if session.question:
             return StopDecision()
-        if session.rejected_rounds >= 2 and not session.busy and first.strip() == "DISPUTED" and body.strip():
-            session.disputed = True
-            return StopDecision()
+        if first.strip() == "DISPUTED" and body.strip():
+            if session.writing:
+                session.fail(session.missing())
+                return StopDecision()
+            if session.rejected_rounds >= 2 and not session.busy:
+                session.disputed = True
+                return StopDecision()
         evidence, problem = {}, ""
         if gate and not session.skip:
             try:
@@ -877,11 +887,7 @@ class Hooks:
         problem = session.stop(evidence, problem, stop)
         if session.final:
             return StopDecision(approval=stop)
-        if session.skip and not session.requested:
-            reason = problem or "Дождись завершения исполнителей."
-        else:
-            reason = followup(session.phase, session.rejected_rounds) + (" " + problem if problem else "")
-        return self.reminder(reason, problem)
+        return self.reminder(self.author_message(problem, stopping=True), problem)
 
     def reminder(self, reason, problem="", *, stale=False):
         session = self.session

@@ -39,7 +39,8 @@ def _result(value):
 
 def _shell_result(value):
     if isinstance(value, str):
-        match = re.fullmatch(r"Process running with session ID ([0-9]+)", value.strip())
+        header = value.partition("\n")[0].strip()
+        match = re.fullmatch(r"Process running with session ID ([0-9]+)", header)
         if match:
             return {"session_id": match[1]}
     return _result(value)

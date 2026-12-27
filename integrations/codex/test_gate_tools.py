@@ -91,7 +91,9 @@ class ToolEventTests(unittest.TestCase):
                 hooks.assert_blocked()
 
     def test_search_process_blocks_until_exit_with_or_without_repeated_arguments(self):
-        for repeat, response in product((False, True), ({"session_id": 47}, "Process running with session ID 47")):
+        responses = ({"session_id": 47}, "Process running with session ID 47",
+                     "Process running with session ID 47\nOutput:\npartial output")
+        for repeat, response in product((False, True), responses):
             with self.subTest(repeat=repeat, response=response):
                 hooks = self.session(test_hooks.HookTests)
                 call = dict(tool_name="Bash", tool_use_id="query")

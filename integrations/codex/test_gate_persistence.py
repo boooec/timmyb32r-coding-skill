@@ -320,6 +320,32 @@ os._exit(11)
         self.assertEqual(review_status(self.directory, self.key)["reminders"], 2)
         self.assertEqual(list(self.directory.iterdir()), [self.store.database])
 
+    def test_parallel_post_deliveries_outlive_a_two_second_queue(self):
+        from review_hook import handle_event
+
+        root = dict(session_id="session", turn_id="first", cwd=str(self.root))
+        handle_event(dict(root, hook_event_name="UserPromptSubmit", prompt="edit"), self.directory)
+        calls = [dict(root, tool_name="Bash", tool_use_id=str(i), tool_input={"cmd": "make check"})
+                 for i in range(3)]
+        for call in calls:
+            handle_event(dict(call, hook_event_name="PreToolUse"), self.directory)
+
+        start = Barrier(len(calls) + 1, timeout=5)
+
+        def finish(call):
+            start.wait()
+            return handle_event(dict(call, hook_event_name="PostToolUse", tool_response={"exit_code": 0}),
+                                self.directory)
+
+        with ThreadPoolExecutor(len(calls)) as pool:
+            with self.store.prepare(self.key):
+                replies = [pool.submit(finish, call) for call in calls]
+                start.wait()
+                time.sleep(2.3)
+            for reply in replies:
+                self.assertEqual(reply.result(timeout=3), {})
+        self.assertFalse(review_status(self.directory, self.key)["busy"])
+
     def test_mcp_authorization_is_bound_to_attempt_and_consumed_once(self):
         args = dict(run=self.run, action="check")
 

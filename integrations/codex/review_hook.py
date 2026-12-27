@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gate import contracts, snapshot
 from gate.hook import CLIENT_ERROR, Hook, TESTER, tool_failed
-from gate.launch_history import fix_result, rejected_spawns, spawn_refused, started_agents, task_name_used
+from gate.launch_history import fix_result, rejected_spawns, spawn_refused, started_agents, task_name_used, worker_exits
 from gate.messages import (CHECK_INSTRUCTIONS, ROLE_INSTRUCTIONS, START, TASK_PREFIX, followup,
                            assignment_marker, context, deny, matches_phase, retry_marker, review_budget)
 from gate.persistence import review_status, update_session
@@ -84,6 +84,10 @@ def _process_handle(data):
 def _process(agent, data):
     handle = _process_handle(data)
     return "process/" + contracts.digest([agent, handle]) if handle else ""
+
+
+def _operation_owner(actor, turn, tool, polled=""):
+    return contracts.digest([actor, turn, tool, polled])
 
 
 def _continuation(text):
@@ -304,6 +308,8 @@ class Hooks:
             return {"systemMessage": session.closed}
         if role not in ROLES and not client and (not gate or launch and not launch.run):
             session.worker_event(role, agent, turn, start)
+            if not gate and not start and turn:
+                self.resolve_worker_exits(event, _operation_owner(contracts.digest([role, agent]), turn, "Bash"))
             return {}
         if start:
             if role in ROLES:
@@ -344,6 +350,13 @@ class Hooks:
             session.outcome.clear()
         observation["delivery"] = contracts.digest(event)
         return self.pending(agent, observation)
+
+    def resolve_worker_exits(self, event, owner):
+        pending = {call: op for call, op in self.session.operations.items()
+                   if op.owner == owner and op.phase == "PENDING" and not op.run and not op.reported}
+        if pending:
+            for call in worker_exits(event["agent_id"], event["turn_id"], pending):
+                pending[call].reported = True
 
     def _repeat_effect(self, event, effect):
         """Index all weaker identities too. A replay may lack a call or delivery ID."""
@@ -536,7 +549,7 @@ class Hooks:
         spawn = tool in {"spawn_agent", "Agent"}
         actor = contracts.digest([role, agent])
         polled = _process(actor, args) if tool == "write_stdin" else ""
-        owner = contracts.digest([actor, turn, tool, polled])
+        owner = _operation_owner(actor, turn, tool, polled)
         fingerprint = ""
         if pre and parent and spawn and task_name_used(event["session_id"], args.get("task_name")):
             return deny("Это имя агента уже занято в беседе. Повтори запуск с новым уникальным task_name.")
@@ -1069,7 +1082,12 @@ def handle_event(event: dict, directory: Path, *, tool_context: bool = True) -> 
     def apply(session, store):
         return Hooks(session, Hook(directory, key, store)).handle(event)
 
-    result = update_session(directory, key, apply, end=name == "SessionEnd")
+    # PostToolUse cannot be retried by the caller. Reserve two of its six
+    # seconds for startup and commit after parallel deliveries have queued.
+    if name == "PostToolUse":
+        result = update_session(directory, key, apply, wait_seconds=4)
+    else:
+        result = update_session(directory, key, apply, end=name == "SessionEnd")
     if not tool_context and name in {"PreToolUse", "PostToolUse"}:
         output = result.get("hookSpecificOutput", {})
         output.pop("additionalContext", None)

@@ -6,10 +6,10 @@ from pathlib import Path
 from . import client, contracts, snapshot
 from .hook import Hook, _profile, review_binding
 from .session import DISPUTE_MESSAGE, ReviewSession, digest
-from .store import Conflict, MissingRun, Store, StoreError
+from .store import SESSION_WAIT_SECONDS, Conflict, MissingRun, Store, StoreError
 
 
-def update_session(directory, key, apply, *, end=False):
+def update_session(directory, key, apply, *, end=False, wait_seconds=SESSION_WAIT_SECONDS):
     """Run apply(session, store) once. Return its answer only after commit.
 
     All task changes must use the supplied store. A concurrent CLI mutation
@@ -24,11 +24,11 @@ def update_session(directory, key, apply, *, end=False):
             return {}
         store.cleanup(key)
         return {}
-    return _apply(Store(directory), key, apply)
+    return _apply(Store(directory), key, apply, wait_seconds=wait_seconds)
 
 
-def _apply(store, key, apply):
-    with store.prepare(key) as draft:
+def _apply(store, key, apply, *, wait_seconds=SESSION_WAIT_SECONDS):
+    with store.prepare(key, wait_seconds=wait_seconds) as draft:
         session = ReviewSession.load(draft.review) if draft.review is not None else ReviewSession()
         previous = session.gate.run if session.gate else None
         previous_stop = session.final.get("stop")

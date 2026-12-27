@@ -1,4 +1,4 @@
-"""Ordinary Codex: match local launch evidence to outstanding calls."""
+"""Ordinary Codex: match local execution evidence to outstanding calls."""
 
 import os
 import re
@@ -57,6 +57,34 @@ def fix_result(event, tool, pending):
     except (OSError, sqlite3.Error, TypeError, ValueError):
         pass
     return {}
+
+
+def worker_exits(agent, turn, pending):
+    """A command's exit is evidence of completion only, never a successful check."""
+    try:
+        with _database("thread_history_1.sqlite") as db:
+            db.create_function("awaited", 1, lambda call: digest(call) in pending)
+            rows = db.execute(
+                "SELECT item_id, item_type, item_json FROM thread_items "
+                "WHERE thread_id=? AND turn_id=? AND awaited(item_id)", (agent, turn))
+            seen, exits = set(), set()
+            for call, kind, raw in rows:
+                key = digest(call)
+                if key in seen:
+                    exits.discard(key)
+                    continue
+                seen.add(key)
+                if kind != "commandExecution":
+                    continue
+                item = decode(raw)
+                code = item.get("exitCode")
+                if (item.get("type") == kind and item.get("id") == call
+                        and item.get("source") == "unifiedExecStartup" and type(code) is int
+                        and item.get("status") == ("completed" if code == 0 else "failed")):
+                    exits.add(key)
+            return exits
+    except (OSError, sqlite3.Error, TypeError, ValueError, AttributeError, RecursionError):
+        return set()
 
 
 def task_name_used(thread, name):

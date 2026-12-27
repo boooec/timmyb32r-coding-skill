@@ -16,6 +16,9 @@ from .contracts import canonical, decode, digest, measured, remember_baseline
 from .session import ReviewSession
 
 
+SESSION_WAIT_SECONDS = 2
+
+
 class StoreError(ValueError):
     """The operation could not establish a valid binding."""
 
@@ -138,14 +141,14 @@ class Store:
             return self._read(db, run)
 
     @contextmanager
-    def prepare(self, key):
+    def prepare(self, key, *, wait_seconds=SESSION_WAIT_SECONDS):
         """Stage a single event. Only commit() makes its changes visible.
 
         Snapshot this session's runs in memory so the hook can use the normal
         Store API, including reads of its own writes, during slow file checks.
         No SQLite lock on the live database is held across the callback.
         """
-        with self._session_lock(key), closing(sqlite3.connect(":memory:")) as staging:
+        with self._session_lock(key, wait_seconds), closing(sqlite3.connect(":memory:")) as staging:
             with self._transaction() as db:
                 review = self.read_review(db, key)
                 runs = self._runs(db, key)
@@ -499,10 +502,10 @@ class Store:
             raise StoreError("Unexpected link in gate storage")
 
     @contextmanager
-    def _session_lock(self, key):
+    def _session_lock(self, key, wait_seconds=SESSION_WAIT_SECONDS):
         """Serialize hook events for one session without locking the database."""
         path = self.database.with_name(f"review-{digest(key)}.lock")
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
             with self._try_lock(path, create=True) as acquired:
                 if acquired:

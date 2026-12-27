@@ -24,6 +24,104 @@ class DesktopLaunchTests(unittest.TestCase):
             hooks.complete_pair(INITIAL)
         return hooks
 
+    def worker_commands(self, hooks, count=1):
+        worker = hooks.new_agent("worker")
+        launch = hooks.pending_launch("worker", INITIAL, identified=True)
+        hooks.send("PostToolUse", **launch, tool_response=worker)
+        hooks.send("SubagentStart", **worker)
+        calls = [dict(worker, tool_name="exec_command", tool_use_id=f"job-{i}", tool_input={"cmd": "make check"})
+                 for i in range(count)]
+        for call in calls:
+            self.assertEqual(hooks.send("PreToolUse", **call), {})
+        return worker, calls
+
+    def index_command(self, hooks, call, **changes):
+        item = dict(type="commandExecution", id=call["tool_use_id"], source="unifiedExecStartup",
+                    status="completed", exitCode=0)
+        item.update(changes)
+        db = sqlite3.connect(hooks.directory / "thread_history_1.sqlite")
+        self.addCleanup(db.close)
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS thread_items(thread_id, turn_id, item_id, item_type, item_json)")
+            db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",
+                       (call["agent_id"], call["turn_id"], call["tool_use_id"], "commandExecution", json.dumps(item)))
+
+    def test_worker_stop_recovers_three_missing_posts_before_both_reviews(self):
+        hooks = self.trace()
+        worker, calls = self.worker_commands(hooks, 3)
+        for call in calls:
+            self.index_command(hooks, call)
+        self.assertIn("SubagentStop", hooks.denied_launch(REVIEWER, INITIAL))
+        hooks.finish(**worker)
+        hooks.complete_pair(INITIAL, identified=True)
+        self.assertIn(FINAL, hooks.send("Stop")["reason"])
+        hooks.complete_pair(FINAL, identified=True)
+        self.assertEqual(hooks.send("Stop"), {})
+        self.assertEqual(review_status(hooks.directory, digest(hooks.root["session_id"]))["completion"], "PASS")
+
+    def test_worker_exit_cannot_hide_a_late_process_or_supply_a_vote(self):
+        hooks = self.trace()
+        worker, (call,) = self.worker_commands(hooks)
+        self.index_command(hooks, call, status="failed", exitCode=1)
+        hooks.finish(**worker)
+        hooks.complete_pair(INITIAL)
+        hooks.send("PostToolUse", **call, tool_response={"session_id": 47})
+        key = digest(hooks.root["session_id"])
+        self.assertEqual(review_status(hooks.directory, key)["initial"], 0)
+        self.assertIn("PostToolUse", hooks.denied_launch(REVIEWER, INITIAL))
+        poll = dict(worker, tool_name="write_stdin", tool_use_id="poll", tool_input={"session_id": 47, "chars": ""})
+        hooks.send("PreToolUse", **poll)
+        hooks.send("PostToolUse", **poll, tool_response={"exit_code": 0})
+        hooks.complete_pair(INITIAL)
+        hooks.complete_pair(FINAL)
+        self.assertEqual(hooks.send("Stop"), {})
+
+    def test_project_worker_must_deliver_the_actual_post(self):
+        hooks = test_hooks.GateHookTests()
+        self.addCleanup(hooks.doCleanups)
+        hooks.setUp()
+        self.enterContext(patch.dict("os.environ", CODEX_HOME=str(hooks.directory)))
+        hooks.publish()
+        hooks.write("PostToolUse")
+        worker = dict(agent_type="worker", agent_id="alice", turn_id="work")
+        launch = dict(tool_name="spawn_agent", tool_use_id="launch", tool_input={"agent_type": "worker"})
+        self.assertEqual(hooks.send("PreToolUse", **launch), {})
+        hooks.send("SubagentStart", **worker)
+        hooks.send("PostToolUse", **launch, tool_response=worker)
+        call = dict(worker, tool_name="Bash", tool_use_id="job", tool_input={"command": "make check"})
+        self.assertEqual(hooks.send("PreToolUse", **call), {})
+        self.index_command(hooks, call)
+        with patch("review_hook.worker_exits", side_effect=AssertionError):
+            hooks.finish(worker)
+            hooks.denied(hooks.launch(REVIEWER))
+        hooks.send("PostToolUse", **call, tool_response={"exit_code": 0})
+        hooks.pair()
+        hooks.pair(FINAL)
+        self.assertEqual(hooks.send("Stop"), {})
+
+    def test_worker_history_must_prove_each_exit_for_the_original_call(self):
+        for fault in ("thread", "turn", "call", "id", "type", "source", "status", "code", "duplicate", "running", "missing"):
+            with self.subTest(fault=fault):
+                hooks = self.trace()
+                worker, (first, last) = self.worker_commands(hooks, 2)
+                self.index_command(hooks, first)
+                fields = {"thread": {"agent_id": "other"}, "turn": {"turn_id": "other"},
+                          "call": {"tool_use_id": "other"}}
+                invalid = {"id": {"id": "other"}, "type": {"type": "agentMessage"},
+                           "source": {"source": "unifiedExecInteraction"}, "status": {"status": "inProgress"},
+                           "code": {"exitCode": False}}
+                if fault != "missing":
+                    self.index_command(hooks, {**last, **fields.get(fault, {})}, **invalid.get(fault, {}))
+                if fault == "duplicate":
+                    self.index_command(hooks, last, status="inProgress")
+                if fault == "running":
+                    hooks.send("PostToolUse", **last, tool_response={"session_id": 47})
+                hooks.finish(**worker)
+                self.assertIn("PostToolUse", hooks.denied_launch(REVIEWER, INITIAL))
+                if fault != "running":
+                    hooks.send("PostToolUse", **last, tool_response={"exit_code": 0})
+                    hooks.complete_pair(INITIAL)
+
     def reject(self, hooks, call, *, thread=None, turn=None, tool="collaborationspawn_agent",
                target="codex_core::tools::router", level="ERROR", error=None):
         # Codex Desktop dispatch errors can skip PostToolUse entirely.

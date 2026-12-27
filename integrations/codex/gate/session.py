@@ -61,8 +61,8 @@ class Operation:
     phase: str = "PENDING"
     process: str = ""
     inspection: str = ""
-    # A closed ordinary request can leave an unanswered call. Keep its identity
-    # for late replies and replay protection, even when a new review can start.
+    # A reported gap or an independently observed worker exit can release
+    # ordinary review. Keep the authorization for late replies and strict mode.
     reported: bool = False
 
     def blocks_review(self, *, strict):

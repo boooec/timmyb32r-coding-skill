@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gate import contracts, snapshot
 from gate.hook import CLIENT_ERROR, Hook, TESTER, tool_failed
-from gate.launch_history import rejected_spawns, spawn_refused, started_agents, task_name_used
+from gate.launch_history import fix_result, rejected_spawns, spawn_refused, started_agents, task_name_used
 from gate.messages import (CHECK_INSTRUCTIONS, ROLE_INSTRUCTIONS, START, TASK_PREFIX, followup,
                            assignment_marker, context, deny, matches_phase, retry_marker, review_budget)
 from gate.persistence import review_status, update_session
@@ -35,6 +35,14 @@ def _result(value):
         except (ValueError, RecursionError):
             return {}
     return value if isinstance(value, dict) else {}
+
+
+def _shell_result(value):
+    if isinstance(value, str):
+        match = re.fullmatch(r"Process running with session ID ([0-9]+)", value.strip())
+        if match:
+            return {"session_id": match[1]}
+    return _result(value)
 
 
 def _spawn_failed(raw, result):
@@ -509,6 +517,9 @@ class Hooks:
         response = self._apply_tool(event, tool, args, effect)
         # A refusal grants no permission. The same call may become valid after freeze.
         if key and response.get("hookSpecificOutput", {}).get("permissionDecision") != "deny":
+            if (not gate and session.skip and not role and not agent and event.get("tool_use_id")
+                    and tool == "Bash" and effect == ToolEffect.READ):
+                content = dict(event=content, read=digest(event["cwd"]), arguments=contracts.digest(args))
             session.deliveries[key] = content
         return response
 
@@ -552,9 +563,12 @@ class Hooks:
             if operation.run or gate or session.closed:
                 return {}
             if parent and session.rejected_rounds:
-                if version := session.fix.observe(event, tool, call):
+                result = _result(event.get("tool_response"))
+                if not result and call in session.fix.pending:
+                    result = fix_result(event, tool, session.fix.pending[call])
+                if version := session.fix.observe(dict(event, tool_response=result), tool, call):
                     session.correction(version)
-            if operation.inspection and operation.phase == "FINISHED":
+            if operation.inspection and not operation.reported and operation.phase == "FINISHED":
                 result = _result(event.get("tool_response"))
                 if (self._command_status(result)[1] and not _process_handle(result)
                         and result.get("status", "completed") in ("completed", "failed")
@@ -620,8 +634,21 @@ class Hooks:
             return {}
         if effect == ToolEffect.CONTROL:
             return {}
-        if effect == ToolEffect.READ and (tool != "Bash" or session.skip and not operation):
+        if effect == ToolEffect.READ and tool != "Bash":
             return {}
+        if tool == "Bash" and session.skip and not operation:
+            read = effect == ToolEffect.READ
+            if not pre and parent and call:
+                # Desktop may omit the command. Only the matching authorization proves the read.
+                authorization = _delivery_key("PreToolUse", None, event["turn_id"], ["tool_use_id", event["tool_use_id"]])
+                proof = session.deliveries.get(authorization)
+                read = (isinstance(proof, dict) and proof.get("read") == digest(event["cwd"])
+                        and (event.get("tool_input") in (None, {})
+                             or read and proof.get("arguments") == contracts.digest(args)))
+            if read:
+                result = _shell_result(event.get("tool_response"))
+                if pre or not (_in_progress(result) or _process_handle(result)):
+                    return {}
         if pre:
             if session.used(key):
                 return deny("Операция уже зарегистрирована.")
@@ -692,8 +719,10 @@ class Hooks:
         return running, not running and type(code) is int
 
     def command_result(self, event, tool, call, owner, actor, polled):
-        result = _result(event.get("tool_response"))
-        process = _process(actor, result) if tool in ("Bash", "write_stdin") else ""
+        shell = tool in ("Bash", "write_stdin")
+        raw = event.get("tool_response")
+        result = _shell_result(raw) if shell else _result(raw)
+        process = _process(actor, result) if shell else ""
         running, exited = self._command_status(result)
         self.session.command_result(call, owner, process=process, running=running, polled=polled,
                                     exited=exited and not process)
@@ -1048,16 +1077,33 @@ def handle_event(event: dict, directory: Path, *, tool_context: bool = True) -> 
     return result
 
 
+def request_recheck(directory, key):
+    def authorize(session, store):
+        session.request_recheck()
+        return {"rejected_rounds": session.rejected_rounds, "stage": session.phase}
+
+    return update_session(directory, key, authorize)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--without-tool-context", action="store_true")
-    parser.add_argument("--status", metavar="SESSION_ID")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--status", metavar="SESSION_ID")
+    action.add_argument("--recheck", metavar="SESSION_ID", help="Одно повторное ревью по просьбе пользователя")
     args = parser.parse_args()
     os.umask(0o077)
     event = None
     try:
         if args.status:
             print(json.dumps(review_status(Path.home() / ".cache/timmy-review", digest(args.status)), ensure_ascii=False))
+            return
+        if args.recheck:
+            try:
+                result = request_recheck(Path.home() / ".cache/timmy-review", digest(args.recheck))
+            except ValueError as cause:
+                parser.error(str(cause))
+            print(json.dumps(result, ensure_ascii=False))
             return
         event = json.load(sys.stdin)
         result = handle_event(

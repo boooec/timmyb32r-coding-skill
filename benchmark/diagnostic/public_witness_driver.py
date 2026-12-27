@@ -149,6 +149,8 @@ def execute(code):
 result = execute(sys.argv[2])
 if required_labels is not None:
     result["assertion_status"] = result["status"]
+    if not required_labels:
+        result["observed_labels"] = sorted(_reached)
     result["missing_labels"] = sorted(set(required_labels) - _reached)
     result.setdefault("fact", None)
     if result["status"] == "ok" and result["missing_labels"]:
@@ -202,6 +204,11 @@ def validate_verdict(verdict, required_labels):
             raise ValueError("Invalid public witness failure fact")
     elif fact is not None:
         raise ValueError("Unexpected public witness failure fact")
+    if not required_labels and "observed_labels" in verdict:
+        labels = verdict["observed_labels"]
+        if not isinstance(labels, list) or labels != normalize_required_labels(labels):
+            raise ValueError("Invalid observed labels")
+        result["observed_labels"] = labels
     return {**result, "assertion_status": assertion_status, "missing_labels": missing, "fact": fact}
 
 
@@ -228,9 +235,15 @@ def run_witness(workspace, code, timeout=_WITNESS_SECONDS, *, required_labels=No
                         pass
             if exit_code != 0:
                 raise RuntimeError(f"Witness process exited with status {exit_code}")
+            limit = 32768 + len(labels_json)
+            if required_labels == []:
+                # The full set of passing test identities can be as large as the XML report.
+                limit += 2_000_000
             with result_path.open(encoding="utf-8") as stream:
-                verdict = json.loads(stream.read(32768 + len(labels_json)))
-            return validate_verdict(verdict, required_labels)
+                payload = stream.read(limit + 1)
+            if len(payload) > limit:
+                return unavailable_result("inconclusive", "Witness report too large", required_labels)
+            return validate_verdict(json.loads(payload), required_labels)
         except (OSError, ValueError) as error:
             raise RuntimeError("Witness process did not return a complete result") from error
 

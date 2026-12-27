@@ -1,13 +1,16 @@
 """Exercise ordinary Codex requests through the same hook as Desktop."""
 
+import json
+import os
 import sqlite3
+import sys
 import subprocess
 import unittest
 from contextlib import closing
 from unittest.mock import patch
 
 import test_hooks
-from review_hook import digest, review_status
+from review_hook import digest, request_recheck, review_status, update_session
 
 INITIAL, FINAL = "[review]", "[final-review]"
 
@@ -159,6 +162,239 @@ class RequestTests(unittest.TestCase):
         self.hooks.launch(self.hooks.new_agent(test_hooks.ROLES[0]), task_name="review_new_task", fork_turns="none")
         self.assertEqual(self.status()["rejected_rounds"], 0)
         self.hooks.assert_blocked()
+
+    def test_explicit_recheck_keeps_count_and_needs_both_pairs(self):
+        home = self.hooks.directory / "home"
+        self.hooks.directory = home / ".cache" / "timmy-review"
+        self.hooks.directory.mkdir(parents=True, mode=0o700)
+        self.submit("Запусти ревью")
+        for _ in range(3):
+            self.hooks.complete_pair(INITIAL, "CHANGES")
+        self.hooks.assert_closed("Автоповторы остановлены")
+        self.submit("Заверши ревью после исправления")
+        self.assertIn("DISPUTED", self.hooks.denied_launch(test_hooks.ROLES[0], INITIAL))
+        subprocess.run([sys.executable, "-I", "-B", test_hooks.SCRIPT, "--recheck", self.hooks.root["session_id"]],
+                       env={**os.environ, "HOME": str(home)}, check=True, capture_output=True)
+        self.assertEqual(self.status()["rejected_rounds"], 3)
+        self.hooks.complete_pair(INITIAL, identified=True)
+        self.assertEqual(self.status()["stage"], FINAL)
+        self.hooks.assert_blocked()
+        self.hooks.complete_pair(FINAL, identified=True)
+        self.assertEqual(self.hooks.send("Stop"), {})
+        self.assertEqual(self.status()["completion"], "PASS")
+
+    def recheck(self):
+        request_recheck(self.hooks.directory, digest(self.hooks.root["session_id"]))
+
+    def test_recheck_requires_fresh_request_and_cannot_replace_a_known_check(self):
+        for _ in range(2):
+            self.hooks.complete_pair(INITIAL, "CHANGES")
+        self.hooks.complete_pair(INITIAL, "CHANGES\nMissing row\nreview-check: app.py | python3 -m unittest")
+        with self.assertRaises(ValueError):
+            self.recheck()
+        self.submit("Заверши ревью")
+        with self.assertRaises(ValueError):
+            self.recheck()
+        self.assertIn("DISPUTED", self.hooks.denied_launch(test_hooks.ROLES[0], INITIAL))
+
+    def test_explicit_recheck_is_single_use_and_never_waives_live_process(self):
+        for _ in range(3):
+            self.hooks.complete_pair(INITIAL, "CHANGES")
+        self.hooks.assert_closed("Автоповторы остановлены")
+        self.submit("Повтори ревью")
+        call = dict(tool_name="Bash", tool_use_id="background", tool_input={"command": "make test"})
+        self.hooks.send("PreToolUse", **call)
+        self.hooks.send("PostToolUse", **call, tool_response={"session_id": 42})
+        self.recheck()
+        self.assertIn("PostToolUse", self.hooks.denied_launch(test_hooks.ROLES[0], INITIAL))
+        poll = dict(tool_name="write_stdin", tool_use_id="poll", tool_input={"session_id": 42, "chars": ""})
+        self.hooks.send("PreToolUse", **poll)
+        self.hooks.send("PostToolUse", **poll, tool_response={"exit_code": 0})
+        self.hooks.complete_pair(INITIAL, "CHANGES")
+        self.submit("Продолжай")
+        self.assertEqual(self.status()["rejected_rounds"], 4)
+        with self.assertRaises(ValueError):
+            self.recheck()
+        self.assertIn("DISPUTED", self.hooks.denied_launch(test_hooks.ROLES[0], INITIAL))
+
+    def test_incomplete_fix_record_cannot_keep_a_finished_operation_open(self):
+        self.hooks.complete_pair(INITIAL, "CHANGES")
+        call = dict(tool_name="Bash", tool_use_id="query", tool_input={"command": "make test"})
+        self.hooks.send("PreToolUse", **call)
+
+        def incomplete(session, store):
+            session.fix.pending[digest("query")] = ["check", "version", {}, "rest"]
+
+        update_session(self.hooks.directory, digest(self.hooks.root["session_id"]), incomplete)
+        self.hooks.send("PostToolUse", **call, tool_response={"exit_code": 0})
+        self.assertFalse(self.status()["busy"])
+        self.assertEqual(self.status()["rejected_rounds"], 1)
+        self.hooks.complete_pair(INITIAL)
+        self.hooks.complete_pair(FINAL)
+        self.assertEqual(self.hooks.send("Stop"), {})
+
+    def test_named_regression_recovers_without_review_check(self):
+        for fault in ("none", "external", "second", "wrong-test", "wrong-root", "unchanged",
+                      "changed-test", "failed-edit", "known-check"):
+            with self.subTest(fault=fault):
+                self.hooks.root["session_id"] += "x"
+                self.source.write_text("value = 0\n")
+                test = self.root / "test_export.py"
+                test.write_text("import unittest, app\nclass Export(unittest.TestCase):\n"
+                                "    def test_row(self): self.assertEqual(app.value, 1)\n"
+                                "    def test_other(self): pass\n")
+                cwd = self.root.parent if fault == "external" else self.root
+                self.hooks.root.update(cwd=str(cwd), turn_id="first")
+                self.hooks.send("UserPromptSubmit", prompt="Задача")
+                for _ in range(2):
+                    self.hooks.complete_pair(INITIAL, "CHANGES")
+                verdict = "CHANGES\nПотеря строки"
+                if fault == "known-check":
+                    verdict += "\nreview-check: app.py | python3 -m unittest test_other"
+                self.hooks.complete_pair(INITIAL, verdict)
+                self.hooks.assert_closed("Автоповторы остановлены")
+                self.hooks.root["turn_id"] = "next"
+                self.hooks.send("UserPromptSubmit", prompt="Исправь")
+                command = "python3 -B -m unittest test_export.Export.test_row"
+                if fault == "second":
+                    test.write_text(test.read_text().replace("test_other(self): pass", "test_other(self): self.fail()"))
+                    first = command.replace("test_row", "test_other")
+                    call = dict(tool_name="Bash", tool_use_id="first-case", tool_input={"command": first})
+                    self.hooks.send("PreToolUse", **call)
+                    result = subprocess.run(first.split(), cwd=self.root, capture_output=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.hooks.send("PostToolUse", **call, tool_response={"exit_code": result.returncode})
+                for phase in ("before", "after"):
+                    if phase == "after" and fault == "wrong-test":
+                        command = command.replace("test_row", "test_other")
+                    call = dict(tool_name="functions.exec_command", tool_use_id=phase)
+                    cmd = f"/bin/zsh -lc '{command}'" if fault == "external" else command
+                    self.hooks.send("PreToolUse", **call, tool_input={"cmd": cmd, "workdir": str(self.root)})
+                    result = subprocess.run(command.split(), cwd=self.root, capture_output=True)
+                    reply = {"cwd": str(self.root.parent)} if phase == "after" and fault == "wrong-root" else {}
+                    status = "failed" if result.returncode else "completed"
+                    response = {"exit_code": result.returncode, "status": status}
+                    self.hooks.send("PostToolUse", **call, **reply,
+                                    tool_response=json.dumps(response) if fault == "external" else response)
+                    if phase == "before":
+                        self.assertEqual(result.returncode, 1)
+                        change = dict(tool_name="apply_patch", tool_use_id="fix", tool_input={
+                            "command": "*** Begin Patch\n*** Update File: app.py\n@@\n-value = 0\n+value = 1\n*** End Patch"})
+                        if fault == "external":
+                            change["tool_input"]["command"] = change["tool_input"]["command"].replace(
+                                "app.py", str(self.source))
+                        self.hooks.send("PreToolUse", **change)
+                        if fault != "unchanged":
+                            self.source.write_text("value = 1\n")
+                        if fault == "changed-test":
+                            test.write_text(test.read_text() + "# changed\n")
+                        outcome = "failed" if fault == "failed-edit" else "completed"
+                        self.hooks.send("PostToolUse", **change, tool_response={"status": outcome})
+                self.assertEqual(self.status()["rejected_rounds"], 3)
+                if fault in ("none", "external", "second"):
+                    self.hooks.complete_pair(INITIAL)
+                    self.hooks.complete_pair(FINAL)
+                    self.assertEqual(self.hooks.send("Stop"), {})
+                else:
+                    self.assertIn("DISPUTED", self.hooks.denied_launch(test_hooks.ROLES[0], INITIAL))
+                    if fault == "changed-test":
+                        self.hooks.assert_closed("Автоповторы остановлены")
+                        self.submit("Запусти повторное ревью")
+                        self.recheck()
+                        self.assertEqual(self.status()["rejected_rounds"], 3)
+                        self.hooks.complete_pair(INITIAL)
+                        self.hooks.assert_blocked()
+                        self.hooks.complete_pair(FINAL)
+                        self.assertEqual(self.hooks.send("Stop"), {})
+
+    def test_desktop_unstructured_reply_needs_matching_command_history(self):
+        self.enterContext(patch.dict(os.environ, CODEX_HOME=str(self.hooks.directory)))
+        db = self.enterContext(closing(sqlite3.connect(self.hooks.directory / "thread_history_1.sqlite")))
+        db.execute("CREATE TABLE thread_items(thread_id, turn_id, item_id, item_type, item_json)")
+        for fault in ("none", "partial", "command", "cwd", "turn", "running", "missing", "edit", "file"):
+            with self.subTest(fault=fault):
+                self.hooks.root["session_id"] += "x"
+                self.submit("Задача")
+                self.source.write_text("value = 0\n")
+                (self.root / "test_export.py").write_text("import unittest, app\nclass Export(unittest.TestCase):\n"
+                                                          "    def test_row(self): self.assertEqual(app.value, 1)\n")
+                for _ in range(3):
+                    self.hooks.complete_pair(INITIAL, "CHANGES")
+                self.submit("Исправь")
+                command = "python3 -B -m unittest test_export.Export.test_row"
+                for code in (1, 0):
+                    call = dict(tool_name="Bash", tool_use_id=f"run-{code}", tool_input={"command": command})
+                    self.hooks.send("PreToolUse", **call)
+                    result = subprocess.run(command.split(), cwd=self.root, capture_output=True)
+                    self.assertEqual(result.returncode, code)
+                    item = dict(type="commandExecution", id=call["tool_use_id"], source="unifiedExecStartup",
+                                cwd=str(self.root.resolve()), command=f"/bin/zsh -lc '{command}'",
+                                status="failed" if code else "completed", exitCode=code)
+                    turn = self.hooks.root["turn_id"]
+                    if not code and fault == "command":
+                        item["command"] = "make test"
+                    if not code and fault == "cwd":
+                        item["cwd"] = str(self.root.parent)
+                    if not code and fault == "turn":
+                        turn = "other"
+                    if not code and fault == "running":
+                        item["status"] = "inProgress"
+                    if code or fault != "missing":
+                        with db:
+                            db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",
+                                       (self.hooks.root["session_id"], turn, item["id"], item["type"], json.dumps(item)))
+                    reply = {key: value for key, value in call.items() if key != "tool_input"} if fault == "partial" else call
+                    self.hooks.send("PostToolUse", **reply, tool_response="output")
+                    if code:
+                        edit = dict(tool_name="apply_patch", tool_use_id="fix", tool_input={
+                            "command": "*** Begin Patch\n*** Update File: app.py\n@@\n-value = 0\n+value = 1\n*** End Patch"})
+                        self.hooks.send("PreToolUse", **edit)
+                        self.source.write_text("value = 1\n")
+                        change = dict(type="fileChange", id=edit["tool_use_id"],
+                                      status="failed" if fault == "edit" else "completed",
+                                      changes=[{"path": str(self.source.resolve()) if fault != "file" else "other.py",
+                                                "kind": {"type": "update", "move_path": None}}])
+                        with db:
+                            db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",
+                                       (self.hooks.root["session_id"], turn, change["id"], change["type"], json.dumps(change)))
+                        self.hooks.send("PostToolUse", **edit, tool_response="output")
+                if fault in ("none", "partial"):
+                    self.hooks.complete_pair(INITIAL)
+                    self.hooks.complete_pair(FINAL)
+                    self.assertEqual(self.hooks.send("Stop"), {})
+                else:
+                    self.assertIn("DISPUTED", self.hooks.denied_launch(test_hooks.ROLES[0], INITIAL))
+
+    def test_desktop_fix_with_relative_workdir_and_partial_reply(self):
+        for reply in ({}, {"cwd": str(self.root.parent)}, {"tool_input": {"cmd": "pytest"}}):
+            with self.subTest(reply=reply):
+                self.hooks.root["session_id"] += "x"
+                self.submit("Исправь")
+                self.check_desktop_fix(reply)
+
+    def check_desktop_fix(self, reply):
+        command = "python3 -B -m unittest test_export"
+        for _ in range(2):
+            self.hooks.complete_pair(INITIAL, "CHANGES")
+        self.hooks.complete_pair(INITIAL, f"CHANGES\nMissing row\nreview-check: app.py | {command}")
+        self.submit("Исправь выгрузку")
+        for code in (1, 0):
+            call = dict(tool_name="functions.exec_command", tool_use_id=f"check-{code}")
+            self.hooks.send("PreToolUse", **call, tool_input={"cmd": command, "workdir": "."})
+            self.hooks.send("PostToolUse", **call, **(reply if not code else {}), tool_response={"exitCode": code})
+            if code:
+                edit = dict(tool_name="apply_patch", tool_use_id="edit", tool_input={
+                    "command": "*** Begin Patch\n*** Update File: app.py\n@@\n-value = 0\n+value = 1\n*** End Patch"})
+                self.hooks.send("PreToolUse", **edit)
+                self.source.write_text("value = 1\n")
+                self.hooks.send("PostToolUse", **edit, tool_response={"status": "completed"})
+        self.assertEqual(self.status()["rejected_rounds"], 3)
+        if reply:
+            self.assertIn("DISPUTED", self.hooks.denied_launch(test_hooks.ROLES[0], INITIAL))
+        else:
+            self.hooks.complete_pair(INITIAL)
+            self.hooks.complete_pair(FINAL)
+            self.assertEqual(self.hooks.send("Stop"), {})
 
     def test_new_task_marker_preserves_the_budget_boundary_on_retry(self):
         for _ in range(2):

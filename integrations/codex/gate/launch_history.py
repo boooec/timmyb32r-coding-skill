@@ -7,8 +7,9 @@ import stat
 from contextlib import closing
 from pathlib import Path
 
-from .contracts import decode
+from .contracts import decode, digest as fingerprint
 from .session import digest
+from .tools import literal_shell_command, patch_paths
 
 
 _ROOT_AGENT = "/root"
@@ -23,6 +24,39 @@ def _database(name):
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
         raise ValueError("Untrusted Codex database")
     return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1))
+
+
+def fix_result(event, tool, pending):
+    """Desktop may return only text. Match the exact operation, never its stdout or diff."""
+    kind = "commandExecution" if tool == "Bash" else "fileChange"
+    try:
+        with _database("thread_history_1.sqlite") as db:
+            rows = db.execute(
+                "SELECT json_extract(item_json, '$.command'), json_extract(item_json, '$.cwd'), "
+                "json_extract(item_json, '$.status'), json_extract(item_json, '$.exitCode'), "
+                "json_extract(item_json, '$.source'), json_array_length(item_json, '$.changes'), "
+                "json_extract(item_json, '$.changes[0].path'), json_extract(item_json, '$.changes[0].kind.type'), "
+                "json_extract(item_json, '$.changes[0].kind.move_path') "
+                "FROM thread_items WHERE thread_id=? AND turn_id=? AND item_id=? "
+                "AND item_type=? AND json_extract(item_json, '$.type')=item_type "
+                "AND json_extract(item_json, '$.id')=item_id LIMIT 2",
+                (event["session_id"], event["turn_id"], event["tool_use_id"], kind)).fetchall()
+        if len(rows) != 1:
+            return {}
+        command, cwd, status, code, source, count, path, change, move = rows[0]
+        args = event.get("tool_input") or {}
+        if tool == "Bash":
+            if (source == "unifiedExecStartup" and cwd == pending["root"]
+                    and fingerprint([tool, literal_shell_command(command), cwd]) == pending["check"]
+                    and type(code) is int and (status, code) in (("completed", 0), ("failed", 1))):
+                return {"exit_code": code}
+        elif (status, count, change, move) == ("completed", 1, "update", None):
+            patch = args.get("command", args.get("patch", ""))
+            if [str(p) for p in patch_paths(patch, event["cwd"])] == [path]:
+                return {"status": "completed"}
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        pass
+    return {}
 
 
 def task_name_used(thread, name):

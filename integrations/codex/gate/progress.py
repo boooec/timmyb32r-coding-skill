@@ -5,10 +5,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import contracts, snapshot
-from .tools import patch_paths, shell_command
+from .tools import literal_shell_command, patch_paths, shell_command
 
 _TEST = re.compile(r"(?:python3 (?:-B )?-m (?:unittest|pytest)|pytest|go test|cargo test|make test)(?: [-\w./]+)*")
 CHECK_PREFIX = "review-check: "
+_NAMED_CASE = re.compile(r"python3 -B -m unittest (test_\w+)\.\w+\.test_\w+", re.ASCII)
+_UNMARKED = "named-regression"
 
 
 def _sources(root, tree, names):
@@ -41,7 +43,7 @@ def review_checks(cwd, lines, findings):
 
 @dataclass
 class FixEvidence:
-    """A rejected pair names the checks that can establish progress."""
+    """Track one failed test, its source edit and the same test passing."""
 
     checks: dict = field(default_factory=dict)
     credited: list[str] = field(default_factory=list)
@@ -50,66 +52,131 @@ class FixEvidence:
     before: str = ""
     after: str = ""
     finding: str = ""
+    project: str = ""
+
+    def __post_init__(self):
+        # A partial observation without a directory cannot prove a fix. The operation
+        # itself still owns its reply and must be allowed to finish.
+        self.pending = {call: entry for call, entry in self.pending.items()
+                        if isinstance(entry, dict) and "cwd" in entry and "root" in entry}
 
     def record(self, checks):
+        if checks and self.project:
+            self.failed = self.after = self.project = ""
         # A resumed reviewer may repeat an already credited finding.
         for finding, check in checks.items():
             if finding not in self.credited:
                 self.checks.setdefault(finding, check)
 
     def observe(self, event, tool, call):
-        if not self.checks or not call or tool not in ("Bash", "apply_patch"):
+        if not call or tool not in ("Bash", "apply_patch"):
             return ""
-        args = event.get("tool_input") or {}
-        command = shell_command(args) if tool == "Bash" else args.get("command")
-        if not isinstance(command, str) or args.get("workdir", event["cwd"]) != event["cwd"]:
+        if not self.checks and not self.project and (self.credited or tool != "Bash"):
             return ""
-        root = Path(event["cwd"])
+        args = event.get("tool_input")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return ""
+        command = literal_shell_command(shell_command(args)) if tool == "Bash" else args.get("command", args.get("patch"))
+        if not isinstance(command, str) or (tool == "apply_patch" and args.get("patch", command) != command):
+            return ""
+        first = event["hook_event_name"] == "PreToolUse"
+        cwd = event["cwd"]
+        earlier = None if first else self.pending.pop(call, None)
+        if not first and (not earlier or earlier["cwd"] != contracts.digest(cwd)):
+            return ""
+        workdir = args.get("workdir", cwd)
+        if not isinstance(workdir, str):
+            return ""
+        if not first and not args and tool == "Bash":
+            workdir = earlier["root"]
+        if workdir == ".":
+            workdir = cwd
+        if tool == "apply_patch" and self.project and workdir == cwd:
+            workdir = self.project
+        root = Path(workdir)
         if not root.is_absolute() or not (root / ".git").is_dir():
             return ""
         root = root.resolve()
-        check = contracts.digest([tool, command, str(root)])
-        if tool == "Bash" and not any(test == check for test, _ in self.checks.values()):
+        if self.checks and root != Path(cwd).resolve():
             return ""
-        first = event["hook_event_name"] == "PreToolUse"
+        check = contracts.digest([tool, command, str(root)])
         if not first:
-            earlier = self.pending.pop(call, None)
-            if not earlier or earlier[0] != check:
+            if tool == "Bash" and not args:
+                # Desktop can omit the command in the matching reply.
+                check = earlier["check"]
+            if earlier["check"] != check or earlier["root"] != str(root):
                 return ""
+        case = ""
+        if tool == "Bash" and not self.checks:
+            if first:
+                match = _NAMED_CASE.fullmatch(command)
+                if not match:
+                    return ""
+                case = match[1] + ".py"
+            else:
+                case = earlier["case"]
+                if not case:
+                    return ""
+        elif tool == "Bash" and not any(test == check for test, _ in self.checks.values()):
+            return ""
         try:
             version, tree = snapshot.file_versions(root)
             sources, rest = {}, ""
+            if case and not _sources(root, tree, {case}):
+                return ""
             if tool == "apply_patch":
-                paths = {str(p.relative_to(root)) for p in patch_paths(command, str(root))}
+                patch_dir = args.get("workdir", cwd)
+                paths = {str(p.relative_to(root)) for p in patch_paths(command, patch_dir if patch_dir != "." else cwd)}
+                if self.project:
+                    if len(paths) != 1:
+                        return ""
+                    name = Path(next(iter(paths))).name
+                    if not name.endswith(".py") or name.startswith("test_") or name.endswith("_test.py"):
+                        return ""
                 sources = _sources(root, tree, paths)
                 rest = contracts.digest({name: entry for name, entry in tree.items() if name not in paths})
         except (ValueError, OSError):
             return ""
         if first:
-            self.pending[call] = [check, version, sources, rest]
+            self.pending[call] = dict(check=check, version=version, sources=sources,
+                                      rest=rest, root=str(root), cwd=contracts.digest(cwd), case=case)
             return ""
         result = event.get("tool_response")
         if (not isinstance(result, dict) or result.get("session_id") or result.get("error")
-                or result.get("success") is False or result.get("status", "completed") != "completed"):
+                or result.get("success") is False):
             return ""
         code = result.get("exit_code", result.get("exitCode"))
-        _, before, original, untouched = earlier
+        if result.get("status", "completed") != "completed":
+            if not (tool == "Bash" and result["status"] == "failed" and type(code) is int and code == 1):
+                return ""
+        before = earlier["version"]
         if tool == "apply_patch":
             completed = type(code) is int and code == 0 or code is None and result.get("status") == "completed"
-            if completed and before == self.before and rest == untouched:
-                self._match_edit(original, sources, version)
+            if completed and before == self.before and rest == earlier["rest"]:
+                self._match_edit(earlier["sources"], sources, version)
         elif type(code) is int and version == before:
             if code:
+                if case:
+                    if code != 1:
+                        return ""
+                    self.project = str(root)
                 self.failed, self.before, self.after = check, version, ""
-            elif check == self.failed and version == self.after and version != self.before:
-                del self.checks[self.finding]
+            elif (check == self.failed and version == self.after and version != self.before
+                  and (self.project or self.finding in self.checks)):
+                self.checks.pop(self.finding, None)
+                self.project = ""
                 self.credited.append(self.finding)
                 self.failed = ""
                 return version
         return ""
 
     def _match_edit(self, original, sources, version):
-        if original.keys() != sources.keys() or any(sources[name] == value for name, value in original.items()):
+        if not original or original.keys() != sources.keys() or any(sources[name] == value for name, value in original.items()):
+            return
+        if self.project:
+            self.finding, self.after = _UNMARKED, version
             return
         for finding, (test, expected) in self.checks.items():
             if self.failed == test and original == expected:

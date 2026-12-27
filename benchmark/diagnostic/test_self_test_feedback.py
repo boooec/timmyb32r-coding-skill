@@ -46,6 +46,49 @@ class SelfTestFeedbackTest(unittest.TestCase):
         self.assertEqual(result["status"], expected, result)
         return result
 
+    def evaluate_submitted(self, files):
+        def execute(files, context, witnesses, *, required_labels):
+            with tempfile.TemporaryDirectory() as directory:
+                workspace = Path(directory)
+                for name, text in files.items():
+                    path = workspace / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text)
+                return [public_witness_driver.run_witness(
+                    workspace, witnesses[0]["code"], required_labels=required_labels)]
+
+        with patch("public_witness.evaluate", side_effect=execute):
+            return self_test_feedback.evaluate(files, {}, track_cases=True)
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "local pytest unavailable")
+    def test_same_class_and_name_in_different_files_are_distinct(self):
+        files = {"test_a.py": "class TestSuite_test:\n    def test_one(self): pass\n",
+                 "test_a/TestSuite_test.py": "def test_one(): pass\n"}
+        result = self.evaluate_submitted(files)
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(len(result["passed_ids"]), 2)
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "local pytest unavailable")
+    def test_large_parameterized_suite_keeps_all_passing_ids(self):
+        source = """import pytest
+@pytest.mark.parametrize("value", range(1000))
+def test_one(value): pass
+"""
+        result = self.evaluate_submitted({"test_one.py": source})
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(len(result["passed_ids"]), 1000)
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "local pytest unavailable")
+    def test_passing_identities_distinguish_renamed_and_skipped_tests(self):
+        original = {"test_one.py": "def test_one(): pass\ndef test_two(): pass\n"}
+        changed = {"test_one.py": "def check_one(): pass\ndef test_two(): pass\n"}
+        before = self.evaluate_submitted(original)
+        after = self.evaluate_submitted(changed)
+        self.assertEqual((before["status"], after["status"]), ("ok", "ok"))
+        self.assertEqual(len(before["passed_ids"]), 2)
+        self.assertEqual(len(after["passed_ids"]), 1)
+        self.assertTrue(set(after["passed_ids"]) < set(before["passed_ids"]))
+
     @unittest.skipUnless(importlib.util.find_spec("pytest"), "local pytest unavailable")
     def test_actual_pass_and_failure(self):
         self.exercise("def test_pass(): assert 2 + 3 == 5\n", "ok")

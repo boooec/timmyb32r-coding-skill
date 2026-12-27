@@ -260,6 +260,21 @@ cp "$src/review_hook.py" "$scripts/review_hook.py"
         event("UserPromptSubmit", prompt="Change a function.")
         event("PostToolUse", tool_name="apply_patch")
         self.assertEqual(event("Stop")["decision"], "block")
+        for number in range(3):
+            for role in ("timmy_reviewer", "timmy_architect"):
+                agent = f"review_{role}_{number}"
+                args = dict(agent_type=role, message="[review]", fork_turns="none", task_name=agent)
+                self.assertEqual(event("PreToolUse", tool_name="spawn_agent", tool_input=args), {})
+                child = dict(agent_id=agent, agent_type=role)
+                event("SubagentStart", **child)
+                verdict = "CHANGES" if role == "timmy_reviewer" else "PASS"
+                event("SubagentStop", **child, last_assistant_message=verdict)
+        self.assertIn("DISPUTED", event("Stop")["systemMessage"])
+        event("UserPromptSubmit", prompt="Повтори ревью после исправления")
+        command = 'python3 -I -B "$HOME/.local/share/timmy-review/review_hook.py" --recheck SESSION_ID'
+        self.assertIn(command, (HERE / "README.md").read_text())
+        result = self.invoke(sys.executable, "-I", "-B", self.hook, "--recheck", "test")
+        self.assertEqual(json.loads(result.stdout)["rejected_rounds"], 3)
         self.finish_reviews(event)
 
     def finish_reviews(self, event, launch=None):

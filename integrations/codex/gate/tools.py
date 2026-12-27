@@ -105,7 +105,7 @@ RG_FLAGS = frozenset(
     (
         "-- --files --files-with-matches --hidden --no-ignore --no-heading --heading "
         "--fixed-strings --line-number --ignore-case --smart-case --count --stats "
-        "--glob --type --type-not --max-count --context --color --no-config"
+        "--glob --type --type-not --max-count --max-columns --context --color --no-config"
     ).split()
 )
 SIMPLE_INSPECTIONS = frozenset(
@@ -156,7 +156,7 @@ def inspection(words: list[str]) -> bool:
         return all(
             not arg.startswith("-")
             or arg.partition("=")[0] in RG_FLAGS
-            or re.fullmatch(r"-([niwlsSvFHhcutTgUoeP]+|[ABCm][0-9]*)", arg)
+            or re.fullmatch(r"-([niwlsSvFHhcutTgUoeP]+|[ABCmM][0-9]*)", arg)
             for arg in args
         )
     if name == "sort":
@@ -176,14 +176,17 @@ _REVIEW_STATUS = re.compile(
 )
 
 
+def literal_shell_command(command: str) -> str:
+    # Only a single quoted script can be unwrapped without interpreting substitutions.
+    wrapper = re.fullmatch(r"(?:/bin/)?(?:ba|z)?sh\s+-l?c\s+'([^']*)'", command)
+    return wrapper[1] if wrapper else command
+
+
 def read_only_shell(command: str, *, status_command: str = "") -> bool:
     if not isinstance(command, str) or not command.strip() or len(command) > 16384:
         return False
     try:
-        # Unwrap only literal scripts. Double quotes allow outer substitutions.
-        wrapper = re.fullmatch(r"(?:/bin/)?(?:ba|z)?sh\s+-l?c\s+'([^']*)'", command)
-        if wrapper:
-            command = wrapper[1]
+        command = literal_shell_command(command)
         # A status query is a read only as the complete command supplied by this run.
         if status_command and command == status_command:
             return True
@@ -198,6 +201,10 @@ def read_only_shell(command: str, *, status_command: str = "") -> bool:
         syntax = command
         if '"' not in command and "\\'" not in command:
             syntax = re.sub(r"'[^']*'", "literal", command)
+        elif "'" not in command and "\\" not in command:
+            # A double-quoted regular expression can include brackets and
+            # parentheses. Keep substitutions and history expansion visible.
+            syntax = re.sub(r'"[^"$`!\n]*"', "literal", command)
         if re.search(r"[<>()`{}$*?\[\x00]", syntax):
             return False
         for line in command.split("\n"):

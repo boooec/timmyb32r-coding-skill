@@ -70,22 +70,32 @@ class Worker:
         # Until the first start, an outstanding launch blocks review on its own.
         # A stray tool receipt alone does not establish a worker.
         return (self.started or self.closed) and any(
-            state in ("observed", "observed_stop") for state in self.turns.values()
+            state in ("observed", "observed_stop", "resumed") for state in self.turns.values()
         )
 
     @property
     def running(self):
         return "active" in self.turns.values() or self.awaiting_start
 
-    def observe_tool(self, role, turn):
+    def observe_tool(self, role, agent, turn, launch):
         """A tool can reveal a resume, but cannot authorize writes before the start."""
         if self.role != role or not turn:
             return False
         state = self.turns.get(turn)
         if state not in (None, "early"):
             return False
+        # Freeze the decision now. A later turn cannot prove this was a resume.
+        if launch and launch.agent == agent and self.can_resume(launch):
+            self.turns[turn] = "finished" if state == "early" else "resumed"
+            return True
         self.turns[turn] = "observed_stop" if state == "early" else "observed"
         return self.awaiting_start
+
+    def can_resume(self, launch):
+        return (launch.role == self.role and launch.receipt == "ACCEPTED"
+                and not launch.run and not launch.client and not self.closed
+                and "finished" in self.turns.values()
+                and (not launch.origin or self.turns.get(launch.origin) == "finished"))
 
     def close(self, turns, launch):
         self.closed = True
@@ -107,7 +117,7 @@ class Worker:
         elif state in ("observed", "observed_stop"):
             self.turns[turn] = "observed_stop"
         elif turn:
-            self.turns[turn] = "finished" if state in ("active", "finished") else "early"
+            self.turns[turn] = "finished" if state in ("active", "finished", "resumed") else "early"
 
 
 @dataclass

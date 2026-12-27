@@ -88,6 +88,7 @@ class StrictRunTest(unittest.TestCase):
         self.enterContext(patch.object(strict.gate_l_stand, "static_tool_receipt", return_value={"version": "test"}))
         self.enterContext(patch.object(strict.slop, "verify_source", return_value="source"))
         self.enterContext(patch.object(strict.slop, "pin_images", return_value={"default": "image"}))
+        self.enterContext(patch.object(strict, "environment", return_value="Python 3.12"))
         self.enterContext(patch.object(strict.slop, "load_tasks", return_value=[self.task]))
         self.enterContext(patch.object(strict.slop, "stage", return_value={"requirement": self.requirement}))
         self.enterContext(patch.object(strict.slop, "_assets", return_value=[]))

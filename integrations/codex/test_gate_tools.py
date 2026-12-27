@@ -1,5 +1,6 @@
 """Replay tool events through the regular and project-bound review hooks."""
 
+from itertools import product
 import unittest
 
 import test_hooks
@@ -29,6 +30,12 @@ class ToolEffectTests(unittest.TestCase):
                      {"cmd": "git diff", "command": None}, {"cmd": ["git", "diff"]}):
             self.assertIs(tool_effect(tool, args), ToolEffect.MAY_WRITE, args)
 
+    def test_quoted_search_does_not_exempt_shell_expansion_or_writes(self):
+        for command in ('rg "test $(touch changed)" src', 'rg "test `touch changed`" src',
+                        'rg "^(a|b)" src > out', 'rg "^(a|b)" src && touch out',
+                        'rg "^(a|b)" src --pre rewrite'):
+            self.assertIs(tool_effect("Bash", {"cmd": command}), ToolEffect.MAY_WRITE, command)
+
     def test_only_a_proven_shell_inspection_is_a_read(self):
         for name in ("Bash", "execcommand", "exec_command", "functions.exec_command"):
             with self.subTest(name=name):
@@ -46,6 +53,60 @@ class ToolEventTests(unittest.TestCase):
         self.addCleanup(hooks.doCleanups)
         hooks.setUp()
         return hooks
+
+    def test_desktop_search_without_repeated_arguments_needs_no_review(self):
+        hooks = self.session(test_hooks.HookTests)
+        hooks.send("UserPromptSubmit", prompt="Где описано поведение?")
+        for index, command in enumerate((
+                'rg -n -i "ошибка|failure" scores.json -m 2 --max-columns 180',
+                'rg -n "^(#|[0-9])" TODO.md',
+                'git log -6 --oneline')):
+            call = dict(tool_name="functions.exec_command", tool_use_id=f"lookup-{index}")
+            self.assertEqual(hooks.send("PreToolUse", **call, tool_input={"cmd": command}), {})
+            self.assertEqual(hooks.send("PostToolUse", **call, tool_response="результат"), {})
+        self.assertEqual(hooks.send("Stop", last_assistant_message="В отчёте."), {})
+
+    def test_partial_shell_reply_cannot_borrow_a_read_from_another_call(self):
+        for variant in ("different_id", "different_turn", "different_cwd", "changed_command", "changed_read", "malformed", "running"):
+            with self.subTest(variant=variant):
+                hooks = self.session(test_hooks.HookTests)
+                call = dict(tool_name="Bash", tool_use_id="query")
+                hooks.send("PreToolUse", **call, tool_input={"command": "git diff"})
+                if variant == "different_id":
+                    call["tool_use_id"] = "other"
+                elif variant == "different_turn":
+                    hooks.root["turn_id"] = "next"
+                    hooks.send("UserPromptSubmit", prompt="Что изменилось?")
+                elif variant == "different_cwd":
+                    call["cwd"] = "other"
+                elif variant == "changed_command":
+                    call["tool_input"] = {"cmd": "git diff >out"}
+                elif variant == "changed_read":
+                    call["tool_input"] = {"command": "git status"}
+                elif variant == "malformed":
+                    call["tool_input"] = []
+                elif variant == "running":
+                    call["tool_response"] = {"session_id": 47}
+                hooks.send("PostToolUse", **call)
+                hooks.assert_blocked()
+
+    def test_search_process_blocks_until_exit_with_or_without_repeated_arguments(self):
+        for repeat, response in product((False, True), ({"session_id": 47}, "Process running with session ID 47")):
+            with self.subTest(repeat=repeat, response=response):
+                hooks = self.session(test_hooks.HookTests)
+                call = dict(tool_name="Bash", tool_use_id="query")
+                args = {"command": 'rg -n "^(#|[0-9])" TODO.md'}
+                hooks.send("PreToolUse", **call, tool_input=args)
+                hooks.send("PostToolUse", **call, tool_input=args if repeat else {},
+                           tool_response=response)
+                self.assertIn("PostToolUse", hooks.denied_launch("timmy_reviewer", "[review]"))
+                poll = dict(tool_name="write_stdin", tool_use_id="poll",
+                            tool_input={"session_id": 47, "chars": ""})
+                hooks.send("PreToolUse", **poll)
+                hooks.send("PostToolUse", **poll, tool_response={"exit_code": 0})
+                hooks.complete_pair("[review]")
+                hooks.complete_pair("[final-review]")
+                self.assertEqual(hooks.send("Stop"), {})
 
     def test_clock_does_not_turn_a_question_into_a_change(self):
         for fixture in (test_hooks.HookTests, test_hooks.GateHookTests):

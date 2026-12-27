@@ -17,6 +17,7 @@ ROLES = (REVIEWER, ARCHITECT)
 REVIEW_SECONDS = 900
 MAX_IDLE_REMINDERS = 2
 UNVERIFIED = "Ревью не подтверждено. Автоповторы остановлены. Нужна ручная проверка."
+MISSING_POST = "Нет PostToolUse ранее разрешённой команды."
 DISPUTE_MESSAGE = (
     "Ревью не завершено. Сообщи пользователю предмет спора или помеху "
     "и что осталось непроверенным."
@@ -60,12 +61,12 @@ class Operation:
     phase: str = "PENDING"
     process: str = ""
     inspection: str = ""
-    # A reported gap can outlive its request. It still blocks approval.
+    # A closed ordinary request can leave an unanswered call. Keep its identity
+    # for late replies and replay protection, even when a new review can start.
     reported: bool = False
 
-    @property
-    def blocks_answer(self):
-        return self.phase == "RUNNING" or (self.phase == "PENDING" and not self.reported)
+    def blocks_review(self, *, strict):
+        return self.phase != "FINISHED" and (strict or self.phase == "RUNNING" or not self.reported)
 
     def report(self, running, process, exited):
         if self.phase == "FINISHED":
@@ -121,6 +122,7 @@ class ReviewSession:
     rejected_pairs: list[str] = field(default_factory=list)
     findings: dict[str, str] = field(default_factory=dict)
     stalled_rounds: int = 0
+    recheck_request: int = 0
     fix: FixEvidence = field(default_factory=FixEvidence)
     # Pending client confirmations consume a specific observation exactly once.
     pending: dict[str, dict[str, dict]] = field(default_factory=dict)
@@ -180,7 +182,7 @@ class ReviewSession:
 
     @property
     def writing(self):
-        return any(item.phase != "FINISHED" for item in self.operations.values())
+        return any(item.blocks_review(strict=self.gate is not None) for item in self.operations.values())
 
     @property
     def busy(self):
@@ -234,7 +236,7 @@ class ReviewSession:
         offers = {role: "" for role in self.retry_offers}
         issued = self.workers.reset()
         operations = {key: item for key, item in self.operations.items() if item.phase != "FINISHED"}
-        if self.closed and not self.gate:
+        if self.closed == f"{UNVERIFIED} {MISSING_POST}" and not self.gate:
             for item in operations.values():
                 if item.phase == "PENDING" and not item.run:
                     item.reported = True
@@ -248,6 +250,7 @@ class ReviewSession:
                       workers=self.workers, pending=confirmations,
                       rejected_pairs=self.rejected_pairs if carry else [],
                       stalled_rounds=self.stalled_rounds if carry else 0,
+                      recheck_request=self.recheck_request if carry else 0,
                       fix=self.fix if carry else FixEvidence())
 
     @property
@@ -416,12 +419,23 @@ class ReviewSession:
                 return entry if entry.status in ("OPEN", "CANCELLED") else None
         return None
 
+    def request_recheck(self):
+        """One user-requested review when the rejected pair supplied no usable check."""
+        if (self.gate or self.closed or self.disputed or self.requested or not self.inherited_budget
+                or self.recheck_request or self.stalled_rounds != MAX_IDLE_REMINDERS + 1
+                or self.fix.checks):
+            raise ValueError("Повторная проверка недоступна.")
+        self.recheck_request = self.requests
+
     @property
     def retry_limit(self):
-        if self.stalled_rounds > MAX_IDLE_REMINDERS:
-            return ("Повторные замечания без исправления. Заверши с DISPUTED. "
-                    "Назови риск и сохрани проверенный результат.")
-        return ""
+        if self.stalled_rounds <= MAX_IDLE_REMINDERS:
+            return ""
+        if (self.recheck_request and self.recheck_request == self.requests
+                and self.stalled_rounds == MAX_IDLE_REMINDERS + 1):
+            return ""
+        return ("Повторные замечания без исправления. Заверши с DISPUTED. "
+                "Назови риск и сохрани проверенный результат.")
 
     def can_launch(self, role, *, fresh=False):
         if self.disputed:
@@ -449,6 +463,7 @@ class ReviewSession:
                 entry.counts_toward_task = False
             self.rejected_pairs.clear()
             self.stalled_rounds = 0
+            self.recheck_request = 0
             self.fix = FixEvidence()
         self.waits.clear()
         self.requested = True
@@ -639,7 +654,8 @@ class ReviewSession:
             return
         if role not in ROLES:
             worker = self.workers.record_identity(agent, role)
-            if worker.observe_tool(role, event.turn):
+            launch = self.workers.assignment(agent)
+            if worker.observe_tool(role, agent, event.turn, launch):
                 self.revoke()
             return
         if not entry:
@@ -786,15 +802,13 @@ class ReviewSession:
         if missing := self.workers.missing:
             return f"Нет {missing}."
         if self.writing:
-            return "Нет PostToolUse ранее разрешённой команды."
+            return MISSING_POST
         return ". ".join(f"{a.role} — нет {a.missing}" for a in self.assignments
                          if a.missing and (not a.retired or a.running))
 
     @property
     def question(self):
-        if not self.skip or self.requested or self.workers.missing or self.awaiting_client:
-            return False
-        if (self.gate and self.writing) or any(item.blocks_answer for item in self.operations.values()):
+        if not self.skip or self.requested or self.writing or self.workers.missing or self.awaiting_client:
             return False
         # A known read-only reviewer can finish the previous request while the author answers.
         return all(not a.running or (a.scope == "previous_request" and a.known_reader)

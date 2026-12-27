@@ -8,6 +8,7 @@ import public_witness
 # This script is executed by the existing isolated witness driver. Its only
 # inputs are the submitted test paths and the separately staged public workspace.
 _SCRIPT = r'''
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -21,7 +22,8 @@ with tempfile.TemporaryDirectory(prefix="candidate-self-tests-") as directory:
     env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS="")
     command = [sys.executable, "-B", "-m", "pytest", "-q",
                "-p", "no:cacheprovider", "-c", "/dev/null", "--rootdir=.",
-               "--confcutdir=.", "--junitxml", str(report), "--", *test_files]
+               "--confcutdir=.", "-o", "junit_family=xunit1",
+               "--junitxml", str(report), "--", *test_files]
     with log.open("wb") as stream:
         result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT,
                                 env=env, timeout=22)
@@ -33,6 +35,10 @@ with tempfile.TemporaryDirectory(prefix="candidate-self-tests-") as directory:
     errors = [case for case in cases if case.find("error") is not None]
     ran = [case for case in cases if case.find("skipped") is None
            and case.find("error") is None]
+    for case in ran:
+        if case not in failures:
+            identity = json.dumps([case.get("file"), case.get("classname"), case.get("name")])
+            check(True, "passed", "passed", label=identity)
     if result.returncode == 1 and failures:
         with log.open("rb") as stream:
             stream.seek(max(0, log.stat().st_size - 750))
@@ -67,11 +73,16 @@ def witness(test_files):
     }
 
 
-def evaluate(files, context):
+def evaluate(files, context, *, track_cases=False):
     """Return actual self-test evidence; failures are not independent oracles."""
     test_files = submitted_tests(files)
     if not test_files:
         return {"status": "missing", "evidence": "No submitted Python self-tests",
                 "test_files": []}
-    result, = public_witness.evaluate(files, context, [witness(test_files)])
+    options = {"required_labels": set()} if track_cases else {}
+    result, = public_witness.evaluate(files, context, [witness(test_files)], **options)
+    if track_cases:
+        result["passed_ids"] = result.pop("observed_labels", [])
+        if result["status"] == "ok" and not result["passed_ids"]:
+            raise ValueError("Missing passing test identities")
     return {**result, "test_files": test_files}

@@ -15,6 +15,8 @@ description: "Apply Timmy’s adaptation of Ousterhout to modules, contracts and
 
 Держи вместе то, что меняется по одной причине. Сравни два дизайна на одном вызове и следующей правке. Одинаковые поля могут иметь разный смысл. Выбирай адаптер вне общего алгоритма. Нормализуй данные в адаптере.
 
+Скрой обязательный порядок, подготовку и очистку или вырази их в интерфейсе.
+
 [Выбор решения](references/core.md) · [границы](references/boundaries.md) · [ошибки](references/errors.md) · [читаемость](references/reading.md). Язык — [Go](references/go.md), [C++](references/cpp.md), [Java](references/java.md), [Rust](references/rust.md) или [иной язык](references/other.md). Читай профиль раз за ход.
 
 Для кода, готовой спеки и по просьбе [проведи ревью](../timmy-code-style/references/review.md). Вопросы и обсуждение пропусти. Ревьюеры не делегируют.

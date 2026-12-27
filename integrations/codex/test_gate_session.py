@@ -596,7 +596,84 @@ class ManagedParticipantTests(unittest.TestCase):
                     self.assertEqual(refusal, "")
                     self.assertEqual(write, {})
 
-    def test_resumed_worker_read_requires_its_own_start_and_stop(self):
+    def test_other_finished_turn_cannot_confirm_the_initial_worker_start(self):
+        for include_origin in (True, False):
+            with self.subTest(include_origin=include_origin):
+                self.check_initial_worker_start(include_origin)
+
+    def check_initial_worker_start(self, include_origin):
+        trace = test_hooks.HookTests()
+        trace.setUp()
+        self.addCleanup(trace.doCleanups)
+        worker = trace.new_agent("worker")
+        launch = trace.pending_launch("worker", INITIAL, identified=True)
+        receipt = worker if include_origin else {"agent_id": worker["agent_id"]}
+        trace.send("PostToolUse", **launch, tool_response=receipt)
+        trace.send("PreToolUse", **worker, tool_name="read_file")
+        trace.finish(**worker)
+        other = dict(worker, turn_id="other")
+        trace.send("SubagentStart", **other)
+        trace.finish(**other)
+        self.assertIn("SubagentStart", trace.denied_launch(REVIEWER, INITIAL))
+        trace.send("SubagentStart", **worker)
+        trace.complete_pair(INITIAL, identified=True)
+        trace.complete_pair(FINAL, identified=True)
+        self.assertEqual(trace.send("Stop"), {})
+
+    def test_first_worker_stop_without_start_still_blocks_review(self):
+        trace = test_hooks.HookTests()
+        trace.setUp()
+        self.addCleanup(trace.doCleanups)
+        worker = trace.new_agent("worker")
+        launch = trace.pending_launch("worker", INITIAL, identified=True)
+        trace.send("PostToolUse", **launch, tool_response=worker)
+        trace.send("PreToolUse", **worker, tool_name="read_file")
+        trace.finish(**worker)
+        self.assertIn("SubagentStart", trace.denied_launch(REVIEWER, INITIAL))
+        trace.send("SubagentStart", **worker)
+        trace.complete_pair(INITIAL, identified=True)
+        trace.complete_pair(FINAL, identified=True)
+        self.assertEqual(trace.send("Stop"), {})
+
+    def test_resumed_worker_stop_cannot_finish_a_pending_command(self):
+        trace = test_hooks.HookTests()
+        trace.setUp()
+        self.addCleanup(trace.doCleanups)
+        worker = trace.new_agent("worker")
+        launch = trace.pending_launch("worker", INITIAL, identified=True)
+        trace.send("PostToolUse", **launch, tool_response=worker)
+        trace.send("SubagentStart", **worker)
+        trace.finish(**worker)
+        resumed = dict(worker, turn_id="followup")
+        command = dict(tool_name="Bash", tool_use_id="work", tool_input={"command": "make check"})
+        trace.send("PreToolUse", **resumed, **command)
+        trace.finish(**resumed)
+        self.assertIn("PostToolUse", trace.denied_launch(REVIEWER, INITIAL))
+        trace.send("PostToolUse", **resumed, **command, tool_response={"exit_code": 0})
+        trace.complete_pair(INITIAL, identified=True)
+        trace.complete_pair(FINAL, identified=True)
+        self.assertEqual(trace.send("Stop"), {})
+
+    def test_resumed_worker_stop_without_start_allows_fresh_review(self):
+        trace = test_hooks.HookTests()
+        trace.setUp()
+        self.addCleanup(trace.doCleanups)
+        worker = trace.new_agent("worker")
+        launch = trace.pending_launch("worker", INITIAL, identified=True)
+        trace.send("PostToolUse", **launch, tool_response=worker)
+        trace.send("SubagentStart", **worker)
+        trace.finish(**worker)
+        resumed = dict(worker, turn_id="followup")
+        trace.send("PreToolUse", **resumed, tool_name="read_file")
+        trace.finish(**dict(resumed, turn_id="other"))
+        self.assertIn("SubagentStart", trace.denied_launch(REVIEWER, INITIAL))
+        trace.finish(**resumed)
+        trace.complete_pair(INITIAL, identified=True)
+        trace.send("SubagentStart", **resumed)
+        trace.complete_pair(FINAL, identified=True)
+        self.assertEqual(trace.send("Stop"), {})
+
+    def test_resumed_worker_read_revokes_votes_until_the_matching_stop(self):
         trace = test_hooks.HookTests()
         trace.setUp()
         self.addCleanup(trace.doCleanups)
@@ -628,13 +705,17 @@ class ManagedParticipantTests(unittest.TestCase):
                         trace.assert_blocked()
                         status = review_status(trace.directory, key)
                         self.assertEqual((status["initial"], status["final"]), (0, 0))
-                        self.assertIn("SubagentStart", status["reason"])
+                        if order[0] == "read":
+                            self.assertIn("SubagentStart", status["reason"])
                     elif step == "start":
                         trace.send("SubagentStart", **resumed)
                     else:
                         trace.finish(**resumed)
                     if step == order[1]:
-                        self.assertIn("Subagent" + order[2].title(), trace.denied_launch(REVIEWER, INITIAL))
+                        if order[2] == "stop":
+                            self.assertIn("SubagentStop", trace.denied_launch(REVIEWER, INITIAL))
+                        else:
+                            self.assertFalse(review_status(trace.directory, key)["busy"])
                 trace.complete_pair(INITIAL)
                 trace.complete_pair(FINAL)
                 self.assertEqual(trace.send("Stop"), {})
@@ -1045,6 +1126,24 @@ class ProjectOperationTests(unittest.TestCase):
         trace.pair(FINAL)
         self.assertEqual(trace.send("Stop"), {})
 
+    def test_closed_project_request_keeps_its_unconfirmed_write(self):
+        trace = self.trace
+        trace.write()
+        stop = trace.send("Stop", last_assistant_message="DISPUTED\nНет результата команды.")
+        self.assertIn("PostToolUse", stop["systemMessage"])
+        trace.event["turn_id"] = "next"
+        trace.run_id = trace.submit()
+        status = review_status(trace.directory, digest(trace.event["session_id"]))
+        self.assertTrue(status["busy"])
+        self.assertIn("PostToolUse", status["reason"])
+        trace.denied(trace.launch(REVIEWER))
+        trace.write("PostToolUse", turn_id="parent")
+        trace.publish()
+        trace.write("PostToolUse")
+        trace.pair()
+        trace.pair(FINAL)
+        self.assertEqual(trace.send("Stop"), {})
+
     def test_interrupted_write_waits_for_the_original_owner(self):
         trace = self.trace
         self.assertEqual(trace.write(), {})
@@ -1387,21 +1486,113 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(trace.send("Stop", hook_run_id="done"), {})
         self.assertEqual(trace.send("Stop", hook_run_id="done"), {})
 
-    def test_pending_post_cannot_consume_the_answer_to_a_later_question(self):
+    def report_missing_command(self, name="old"):
         trace = self.trace
-        trace.send("PreToolUse", tool_name="Bash", tool_use_id="old", tool_input={"command": "make check"})
+        call = dict(tool_name="Bash", tool_use_id=name, tool_input={"command": "make check"},
+                    turn_id=trace.root["turn_id"])
+        trace.send("PreToolUse", **call)
         stop = trace.send("Stop", last_assistant_message="DISPUTED\nНет результата команды.")
         self.assertIn("PostToolUse", stop["systemMessage"])
-        trace.root["turn_id"] = "question"
-        trace.send("UserPromptSubmit", prompt="Сколько осталось?")
-        self.assertEqual(trace.send("Stop", last_assistant_message="Жду результат команды."), {})
+        self.assertEqual(trace.send("Stop"), stop)
+        return call
+
+    def test_unrelated_closure_cannot_release_an_unreported_command(self):
+        trace = self.trace
+        call = dict(tool_name="Bash", tool_use_id="job", tool_input={"command": "make check"},
+                    turn_id=trace.root["turn_id"])
+        trace.send("PreToolUse", **call)
+        trace.send("PreToolUse", **dict(call, tool_input={"command": "make test"}))
+        trace.assert_closed("Повтор события")
+        trace.root["turn_id"] = "next"
+        trace.send("UserPromptSubmit", prompt="Проверь новую версию")
         self.assertIn("PostToolUse", trace.denied_launch(REVIEWER, INITIAL))
-        self.assertNotEqual(review_status(trace.directory, digest(trace.root["session_id"]))["completion"], "PASS")
-        trace.send("PostToolUse", tool_name="Bash", tool_use_id="old", turn_id="turn-1",
-                   tool_input={"command": "make check"}, tool_response={"exit_code": 0})
+        trace.send("PostToolUse", **call, tool_response={"exit_code": 0})
         trace.complete_pair(INITIAL)
         trace.complete_pair(FINAL)
         self.assertEqual(trace.send("Stop"), {})
+
+    def test_pending_post_cannot_consume_the_answer_to_a_later_question(self):
+        trace = self.trace
+        call = self.report_missing_command()
+        trace.root["turn_id"] = "question"
+        trace.send("UserPromptSubmit", prompt="Сколько осталось?")
+        self.assertEqual(trace.send("Stop", last_assistant_message="Жду результат команды."), {})
+        self.assertNotEqual(review_status(trace.directory, digest(trace.root["session_id"]))["completion"], "PASS")
+        trace.send("PostToolUse", **call, tool_response={"exit_code": 0})
+        trace.complete_pair(INITIAL)
+        trace.complete_pair(FINAL)
+        self.assertEqual(trace.send("Stop"), {})
+
+    def test_question_with_read_after_missing_post_does_not_consume_a_review(self):
+        trace = self.trace
+        self.report_missing_command()
+        trace.root["turn_id"] = "question"
+        trace.send("UserPromptSubmit", prompt="Какие изменения в проекте?")
+        lookup = dict(tool_name="functions.exec_command", tool_use_id="lookup")
+        trace.send("PreToolUse", **lookup, tool_input={"cmd": "git diff --stat"})
+        trace.send("PostToolUse", **lookup, tool_response="2 files changed")
+        reply = dict(last_assistant_message="Изменены два файла.", hook_run_id="reply")
+        self.assertEqual(trace.send("Stop", **reply), {})
+        self.assertEqual(trace.send("Stop", **reply), {})
+        status = review_status(trace.directory, digest(trace.root["session_id"]))
+        self.assertEqual((status["stage"], status["reminders"]), ("question", 0))
+        trace.send("PreToolUse", tool_name="apply_patch", tool_use_id="patch")
+        trace.send("PostToolUse", tool_name="apply_patch", tool_use_id="patch")
+        trace.assert_blocked()
+
+    def test_desktop_new_request_can_finish_both_pairs_after_two_reported_missing_posts(self):
+        trace = self.trace
+        first = self.report_missing_command("first")
+        trace.root["turn_id"] = "next"
+        trace.send("UserPromptSubmit", prompt="Ещё одна проверка")
+        self.report_missing_command("second")
+        trace.root["turn_id"] = "review"
+        trace.send("UserPromptSubmit", prompt="Проверь новую версию")
+        reused = trace.send("PreToolUse", **dict(first, turn_id="review"))
+        self.assertEqual(reused["hookSpecificOutput"]["permissionDecision"], "deny")
+        trace.complete_pair(INITIAL, identified=True)
+        status = review_status(trace.directory, digest(trace.root["session_id"]))
+        self.assertEqual((status["stage"], status["initial"], status["final"]), (FINAL, 2, 0))
+        self.assertIn(FINAL, trace.send("Stop", hook_run_id="next-phase")["reason"])
+        trace.complete_pair(FINAL, identified=True)
+        self.assertEqual(trace.send("Stop", hook_run_id="complete"), {})
+        self.assertEqual(trace.send("Stop", hook_run_id="complete"), {})
+        self.assertEqual(review_status(trace.directory, digest(trace.root["session_id"]))["completion"], "PASS")
+
+    def test_desktop_late_post_revokes_new_votes_and_tracks_the_original_process(self):
+        trace = self.trace
+        old = self.report_missing_command()
+        trace.root["turn_id"] = "review"
+        trace.send("UserPromptSubmit", prompt="Новая задача")
+        trace.complete_pair(INITIAL)
+        trace.complete_pair(FINAL)
+        self.assertEqual(trace.send("Stop", hook_run_id="approved"), {})
+        trace.send("PostToolUse", **old, tool_response={"session_id": 47})
+        status = review_status(trace.directory, digest(trace.root["session_id"]))
+        self.assertEqual((status["initial"], status["final"], status["busy"]), (0, 0, True))
+        self.assertIn("PostToolUse", trace.denied_launch(REVIEWER, INITIAL))
+        self.assertNotEqual(trace.send("Stop", hook_run_id="approved"), {})
+        poll = dict(tool_name="write_stdin", tool_use_id="poll", tool_input={"session_id": 47, "chars": ""})
+        trace.send("PreToolUse", **poll)
+        trace.send("PostToolUse", **poll, tool_response={"exit_code": 0})
+        trace.complete_pair(INITIAL)
+        trace.complete_pair(FINAL)
+        self.assertEqual(trace.send("Stop", hook_run_id="fresh"), {})
+
+    def test_desktop_reported_gap_cannot_release_an_unrelated_command_or_live_process(self):
+        trace = self.trace
+        self.report_missing_command()
+        trace.root["turn_id"] = "next"
+        trace.send("UserPromptSubmit", prompt="Другая задача")
+        call = dict(tool_name="Bash", tool_use_id="current", tool_input={"command": "make check"})
+        trace.send("PreToolUse", **call)
+        self.assertIn("PostToolUse", trace.denied_launch(REVIEWER, INITIAL))
+        trace.send("PostToolUse", **call, tool_response={"session_id": 47})
+        trace.send("Stop", last_assistant_message="DISPUTED\nПроцесс пока работает.")
+        trace.root["turn_id"] = "later"
+        trace.send("UserPromptSubmit", prompt="Продолжай")
+        self.assertIn("PostToolUse", trace.denied_launch(REVIEWER, INITIAL))
+        self.assertTrue(review_status(trace.directory, digest(trace.root["session_id"]))["busy"])
 
     def test_lost_write_result_blocks_review_until_matching_post(self):
         trace = self.trace

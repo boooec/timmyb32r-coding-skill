@@ -12,7 +12,7 @@ from gate.contracts import canonical, decode, observation
 from gate.persistence import receipt
 from gate.store import Store
 from gate_mcp import dispatch
-from review_hook import handle_event
+from review_hook import digest, handle_event, request_recheck
 from test_gate_end_to_end import CASES, FIXTURE, REQUIREMENTS
 
 
@@ -828,6 +828,8 @@ class GateMcpTests(unittest.TestCase):
         self.assertEqual(before["review"]["completion"], "BLOCKED")
         self.assertIn("DISPUTED", before["review"]["reason"])
         self.assertNotIn("next", before)
+        with self.assertRaises(ValueError):
+            request_recheck(self.directory, digest(self.event["session_id"]))
         refusal = self.review()
         self.denied(refusal)
         self.assertIn("DISPUTED", refusal["hookSpecificOutput"]["permissionDecisionReason"])

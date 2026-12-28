@@ -354,6 +354,25 @@ func TestTotal(t *testing.T) {
         self.assertFalse((package / "main.go").exists())
 
     @unittest.skipUnless(GO_IMAGE, "requires TIMMY_GATE_GO_IMAGE")
+    def test_internal_go_package_is_callable_from_the_project_module(self):
+        entry = "internal/price"
+        profile = dict(PROFILE, language="go", entry=entry, image=GO_IMAGE, required_tests=[],
+                       public_interface="example.org/rates/internal/price.Total(value int) int")
+        for tree in (self.before, self.after):
+            (tree / "go.mod").write_text("module example.org/rates\n\ngo 1.24\n")
+            package = tree / entry
+            package.mkdir(parents=True)
+            (package / "tax.go").write_text("package price\n\nconst tax = 2\n")
+            (package / "tax_test.go").write_text('package price\nimport "testing"\nfunc TestTax(t *testing.T) {}\n')
+        (self.after / entry / "price.go").write_text("package price\nfunc Total(value int) int { return value + tax }\n")
+        probe = client(GO_CLIENT["args"][0].replace("pkg/price", entry))
+        before = runner.run(self.before, profile, [probe])
+        self.assertEqual(before[-1]["evidence"].get("missing_symbols"), ["Total"], before)
+        after = runner.run(self.after, profile, [probe])
+        self.assertEqual([row["status"] for row in after], ["PASS"] * 3, after)
+        self.assertFalse((self.after / ".timmy-client").exists())
+
+    @unittest.skipUnless(GO_IMAGE, "requires TIMMY_GATE_GO_IMAGE")
     def test_go_client_must_import_the_configured_package(self):
         name = "example.org/rates:TestTotal"
         profile = dict(PROFILE, language="go", entry=".", image=GO_IMAGE, required_tests=[name],

@@ -223,7 +223,7 @@ def go_tests(image, files, package, required, *, selected=False, skip=(), timeou
 
 
 def _go_result(result, required):
-    events, _, invalid = go_cli._events(result.stdout)
+    events, _, invalid = go_cli._events(result.stdout, include_build=True)
     if result.returncode and not any(event.get("Test") for event in events) and any(
             marker in result.stdout + result.stderr for marker in (
             b"module lookup disabled", b"missing go.sum", b"no space left", b"requires go >=",
@@ -243,6 +243,8 @@ def _go_result(result, required):
     return {
         "passed": status == "PASS" and result.returncode == 0,
         "exit_code": result.returncode,
+        "build_failed": any(event["Action"] == "build-fail" or event.get("FailedBuild")
+                            or event.get("Output", "").rstrip().endswith("[setup failed]") for event in events),
         "cases": {name: observed.get(name) == "pass" for name in required},
         "observed": observed,
         "skipped": sorted(name for name, action in observed.items() if action == "skip"),

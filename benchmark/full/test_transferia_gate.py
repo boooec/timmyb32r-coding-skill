@@ -1,0 +1,252 @@
+"""Exercise Transferia clarification and regression replay without a model."""
+
+from contextlib import nullcontext
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from benchmark.full import catalog, catalog_transferia as transferia, workflow
+from integrations.codex import gate_mcp
+from gate.contracts import canonical, decode, observation
+from gate.store import Store
+from review_hook import handle_event
+
+
+# The tester asks for a concrete invocation of the published calls.
+_SCENARIOS = {
+    "P04": (
+        "discovery", "DiagnosticWorker(0, 2, source, sink).Refresh()",
+        "Refresh an empty source, then fail to open the discovery source.",
+        "The first refresh lists partitions once. The second reports the factory failure.",
+        '"github.com/transferia/transferia/pkg/abstract"',
+        """type discovery struct { abstract.QueueToS3Source; calls int }
+func (d *discovery) ListPartitions() ([]abstract.Partition, error) { d.calls++; return nil, nil }
+func (d *discovery) Stop() {}""",
+        """d := &discovery{}
+    source := func(abstract.Partition) (abstract.QueueToS3Source, error) { return d, nil }
+    sink := func() (abstract.QueueToS3Sink, error) { return nil, fmt.Errorf("unexpected sink") }
+    err := project.DiagnosticWorker(0, 2, source, sink).Refresh()
+    failed := func(abstract.Partition) (abstract.QueueToS3Source, error) { return nil, fmt.Errorf("offline") }
+    fmt.Print(err == nil && d.calls == 1 && project.DiagnosticWorker(0, 2, failed, sink).Refresh() != nil)""",
+    ),
+    "E02": (
+        "engine", 'ExtractNameClusterEngine("CREATE TABLE t (v String) ENGINE = Log")',
+        "Read the engine clause of a CREATE TABLE statement without a cluster.",
+        "The parser finds the Log engine and no cluster clause.",
+        "", "",
+        """cluster, engine, ok := project.ExtractNameClusterEngine("CREATE TABLE t (v String) ENGINE = Log")
+    fmt.Print(ok && cluster == "" && engine == "Log")""",
+    ),
+    "P08": (
+        "shared", "DiagnosticLogger(output, 1, time.Hour).WithName(name).Info(message)",
+        "Send the same info message through a parent and a named child with a limit of one.",
+        "Only one message reaches the underlying logger.",
+        '"time"\n    "go.ytsaurus.tech/library/go/core/log"',
+        """type sink struct { log.Logger; count int }
+func (s *sink) WithName(string) log.Logger { return s }
+func (s *sink) Info(string, ...log.Field) { s.count++ }""",
+        """output := &sink{}
+    root := project.DiagnosticLogger(output, 1, time.Hour)
+    root.Info("retry")
+    root.WithName("child").Info("retry")
+    fmt.Print(output.count == 1)""",
+    ),
+    "L01": (
+        "trace", 'ContractTrace(fmt.Errorf("plain"))',
+        "Pass an ordinary error without any stack frames.",
+        "The compact trace is empty.",
+        "", "",
+        """fmt.Print(project.ContractTrace(fmt.Errorf("plain")) == "")""",
+    ),
+}
+
+
+def _stage(task, root, *, live):
+    if live:
+        return workflow.stage_input(task, 1, root)
+    # The catalog owns the original requests. Only the local checkout and image are optional.
+    def starter(task, spec):
+        return {f"{spec['entry']}/base.go": f"package {spec['package']}\n".encode()}
+
+    with patch.object(transferia, "repository", return_value=root), \
+            patch.object(transferia, "_module_files", return_value={"go.mod": b"module github.com/transferia/transferia\n"}), \
+            patch.object(transferia, "starter", side_effect=starter), \
+            patch.object(catalog, "image", return_value="sha256:" + "a" * 64):
+        return workflow.stage_input(task, 1, root)
+
+
+class TransferiaGateTest(unittest.TestCase):
+    def test_missing_database_changes_expectation_without_rewriting_stage_eleven(self):
+        task = next(item for item in catalog.tasks() if item["id"] == "L01")
+        with patch.object(transferia, "repository", return_value=Path(".")), \
+                patch.object(transferia, "_module_files", return_value={"go.mod": b"module example.org/demo\n"}):
+            _, old = catalog._stage(task, 11)
+            _, new = catalog._stage(task, 20)
+        fixture = "testdata/3D000.txt"
+        self.assertIn(fixture, old["prompt"])
+        self.assertNotIn("postgres.database_not_found", old["prompt"])
+        self.assertIn(fixture, new["prompt"])
+        self.assertIn("TestStage12 use a tracked slot", new["prompt"])
+        self.assertNotIn(transferia._step(task, 11)[1]["prompt"], new["prompt"])
+        self.assertIn(old["required_tests"][-1], new["required_tests"])
+        previous = {
+            "go.mod": b"module example.org/demo\n\ngo 1.24\n",
+            "login.go": b'package demo\nconst missing = "generic.invalid_credentials"\nfunc ContractWrap(err error) error { return err }\n',
+            "login_test.go": b'''package demo
+import ("os"; "strings"; "testing")
+func TestStage11(t *testing.T) {
+    want := "generic.invalid_credentials"
+    if data, err := os.ReadFile("testdata/3D000.txt"); err == nil {
+        want = strings.TrimSpace(string(data))
+    } else if !os.IsNotExist(err) { t.Fatal(err) }
+    if missing != want { t.Fatal(missing) }
+}
+func TestNeighbor(t *testing.T) { if missing == "" { t.Fatal("missing code") } }
+''',
+        }
+        updated = {**previous, fixture: b"postgres.database_not_found\n",
+                   "login.go": b'''package demo
+import "errors"
+const missing = "postgres.database_not_found"
+func ContractWrap(err error) error {
+    if err.Error() == "55P03" { return errors.New("postgres.lock_timeout") }
+    return err
+}
+''',
+                   "lock_test.go": b'''package demo
+import ("errors"; "testing")
+func TestStage20(t *testing.T) {
+    if err := ContractWrap(errors.New("55P03")); err.Error() != "postgres.lock_timeout" { t.Fatal(err) }
+}
+'''}
+        self.assertFalse(workflow._protected_tests(previous, updated))
+        damaged = {**updated, "login_test.go": updated["login_test.go"].split(b"func TestNeighbor")[0]}
+        self.assertEqual(workflow._protected_tests(previous, damaged), ["login_test.go"])
+        self.assertEqual(workflow._protected_tests(updated, {**updated, fixture: b""}), [fixture])
+        if os.environ.get("TIMMY_TEST_TRANSFERIA_GATE") == "1":
+            from gate import runner
+            names = ["example.org/demo:TestStage11", "example.org/demo:TestStage20"]
+            profile = dict(adapter="project", fixture="project", transport="mcp", language="go", entry=".",
+                           image=catalog.image(task), required_tests=names, public_interface=new["requirement"], allowed_args=[])
+            with tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                workflow._restore(root / "before", previous)
+                workflow._restore(root / "after", updated)
+                build, tests = runner.run(root / "after", profile, [], baseline=root / "before", regressions=names)
+                self.assertEqual((build["status"], tests["status"]), ("PASS", "PASS"), tests)
+                self.assertCountEqual(tests["evidence"]["baseline_regression"]["evidence"]["failed"], names)
+
+    def test_author_clarifies_the_call_without_rewriting_the_requirement(self):
+        for task in catalog.tasks():
+            if task["id"] in _SCENARIOS:
+                with self.subTest(task=task["id"]), tempfile.TemporaryDirectory() as work:
+                    self._clarify(task, Path(work).resolve())
+
+    def _clarify(self, task, work):
+        root = work / "project"
+        directory = work / "gate"
+        live = os.environ.get("TIMMY_TEST_TRANSFERIA_GATE") == "1"
+        stage = _stage(task, root, live=live)
+        subprocess.run(["git", "init", "-q", root], check=True)
+        profile = dict(stage["profile"], root=str(root), transport="mcp")
+        store = Store(directory)
+        path = directory / "profile.json"
+        path.write_bytes(canonical([profile]))
+        path.chmod(0o600)
+        event = dict(session_id="test", turn_id="first", cwd=str(root))
+
+        def send(name, **fields):
+            return handle_event({**event, "hook_event_name": name, **fields}, directory)
+
+        prompt = stage["prompt"]
+        if task["id"] == "P04":
+            self.assertIn("ListPartitions() ([]abstract.Partition, error)", prompt)
+        if task["id"] == "E02":
+            self.assertEqual(profile["entry"], "pkg/providers/clickhouse/schema/ddl_parser")
+        context = send("UserPromptSubmit", prompt=prompt)["hookSpecificOutput"]["additionalContext"]
+        run = re.search(r"Quality Gate R=(\w+)", context)[1]
+        sequence = 0
+
+        def call(action, **fields):
+            nonlocal sequence
+            sequence += 1
+            arguments = dict(action=action, run=run, **fields)
+            tool = dict(tool_name="mcp__timmy__gate", tool_use_id=f"call-{sequence}", tool_input=arguments)
+            self.assertEqual(send("PreToolUse", **tool), {})
+            result = gate_mcp.dispatch(directory, root, arguments)
+            send("PostToolUse", **tool, tool_response={"structuredContent": result})
+            return result
+
+        name, signature, when, expect, imports, declarations, exercise = _SCENARIOS[task["id"]]
+        source = transferia._step(task, 1)[1]["prompt"]
+        self.assertIn(source, prompt)
+        regression, = profile["required_tests"]
+        requirement = dict(id=name, source=source, kind="add", proof="process", stage="now",
+                           when=when, expect=expect, regression=regression)
+        begin = dict(request=prompt, requirements=[requirement])
+        module = regression.split(":")[0]
+        client = f"""package main
+import (
+    "fmt"
+    project "{module}"
+    {imports}
+)
+{declarations}
+func main() {{
+    {exercise}
+}}
+"""
+        case = dict(case=name, source=source, adapter="project", fixture="project", args=[client],
+                    expect={"exit": 0, "stdout": {"op": "json", "value": True}}, reason=expect)
+        question = f"What public call can I use to check {name}?"
+
+        def tester(home, binary, payload, **kwargs):
+            inputs = decode(payload.splitlines()[-1])
+            self.assertEqual(inputs["prompt"], prompt)
+            self.assertEqual(inputs["requirements"], [dict(source=source, kind="add", when=when, expect=expect)])
+            self.assertIn(profile["public_interface"], inputs["public_interface"])
+            self.assertIn(signature.partition("(")[0], profile["public_interface"])
+            known = signature in inputs["public_interface"]
+            packet = dict(assignment=inputs["assignment"], gaps=[], questions=[] if known else [question],
+                          cases=[case] if known else [])
+            return b"\n".join(map(canonical, [
+                {"type": "thread.started"}, {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": canonical(packet).decode()}},
+                {"type": "turn.completed"},
+            ]))
+
+        def baseline(tree, config, cases):
+            self.assertTrue((tree / profile["entry"]).is_dir())
+            self.assertEqual(cases, [case])
+            return [
+                observation("build", "PASS", {"reason": "baseline package built"}),
+                observation("tests", "PASS", {"passed": []}),
+                observation(name, "FAIL", {"missing_symbols": [signature.partition("(")[0]]}),
+            ]
+
+        checks = nullcontext() if live else patch("gate.runner.run", side_effect=baseline)
+        with patch.dict(os.environ, {"TIMMY_TESTER_CODEX": "/usr/bin/true"}), \
+                patch("gate.isolated_tester._run", side_effect=tester) as generate, checks:
+            self.assertEqual(call("status")["next"], "begin")
+            first = call("begin", data=begin)
+            self.assertEqual(first["questions"], [question])
+            self.assertEqual(call("freeze")["status"], "BLOCKED")
+            second = call("begin", data={**begin, "interface": signature})
+            self.assertEqual(second["status"], "PASS", second)
+            self.assertEqual(call("status")["next"], "freeze")
+            frozen = call("freeze")
+            self.assertEqual(frozen["status"], "PASS", frozen)
+            self.assertEqual(frozen["cases"], [case])
+            self.assertEqual(generate.call_count, 2)
+        state = store.read(run)
+        self.assertEqual(state["frozen"]["requirements"], [requirement])
+        self.assertEqual(state["frozen"]["covers"], {name: [name]})
+        self.assertEqual(state["frozen"]["baseline_results"][-1]["status"], "FAIL")
+
+
+if __name__ == "__main__":
+    unittest.main()

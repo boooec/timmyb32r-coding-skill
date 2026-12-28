@@ -61,6 +61,17 @@ class ReportTest(unittest.TestCase):
         self.assertIn("balance", self.markdown)
         self.assertIn("Правка в Ledger.add", self.markdown)
 
+    def test_external_build_errors_do_not_look_like_behavioral_failures(self):
+        row = stage("timmy", 2, cases={"TestContractBalance": False})
+        row["grade"]["details"] = {"build_failures": ["ledger"], "failed_packages": ["ledger"]}
+        row["reason"] = "Ошибка сборки внешних проверок"
+        self.rows[1] = row
+        self.rows[3] = stage("api", 2, cases={"TestContractBalance": True})
+        self.build()
+        self.assertIn("Ошибка сборки", self.markdown)
+        self.assertIn("Проверьте сборку внешнего клиента", self.markdown)
+        self.assertNotIn("TestContractBalance", self.markdown)
+
     def test_design_breaks_ties_after_averaging_each_chain(self):
         self.plan["tasks"].append(task("clock", 1))
         self.rows = [stage("timmy", score=4), stage("timmy", 2, score=4),

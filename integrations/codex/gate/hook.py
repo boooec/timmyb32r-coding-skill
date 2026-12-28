@@ -122,7 +122,8 @@ class Hook:
         if turn.prompt_hash:
             return (f"Quality Gate R={turn.run}. Для правок вызови mcp__timmy__gate с action=status, run=R. "
                     "Сверь contract и next. Для action=begin передай run=R и data с буквальным "
-                    "запросом request и массивом requirements. Исполнитель сам "
+                    "запросом request и массивом requirements. Для проекта передай сигнатуры в data.interface. "
+                    "При вопросах тестировщика уточни interface и повтори begin с прежними требованиями. Исполнитель сам "
                     "запустит независимого тестировщика. Вызови freeze с тем же run. Правь через "
                     "apply_patch. Перед ревью вызови check и передай обеим парам снимки и сводку. "
                     "На каждый назначенный inspection ответь строкой «ID: основание»." + resume)

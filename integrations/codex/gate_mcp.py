@@ -15,6 +15,8 @@ from gate.persistence import claim_mcp_call
 TOOL = {
     "name": "gate",
     "description": "Start with status for the assigned run and its contract. For begin send the exact user request and requirements in data. "
+                   "For a project, add data.interface with the public call signatures. If the tester asks for "
+                   "details, repeat begin with the same request and requirements and clarify only interface. "
                    "Use the same run for freeze, check and status. Doctor takes no other arguments.",
     "inputSchema": {
         "type": "object",
@@ -37,13 +39,21 @@ def _process_requirements(requirements):
 
 
 def _begin(directory, root, profile, state, data):
-    if not {"request", "requirements"} <= data.keys() or data.keys() - {"request", "requirements", "continue_from"}:
+    allowed = {"request", "requirements", "continue_from", "interface"}
+    if not {"request", "requirements"} <= data.keys() or data.keys() - allowed:
         raise ValueError("Expected the original request and requirements")
     request = data["request"]
     if not isinstance(request, str) or not request.strip():
         raise ValueError("Empty request")
+    interface = data.get("interface", state.get("tester_interface"))
+    if "interface" in data:
+        if not project.enabled(profile) or not isinstance(interface, str) or not interface.strip():
+            raise ValueError("Expected a non-empty project interface")
+        if len(interface.encode()) > project.MAX_CLIENT_BYTES:
+            raise ValueError("Project interface is too large")
     run = state["run"]
-    result = timmy_gate.execute(directory, root, "begin", run, {k: v for k, v in data.items() if k != "request"})
+    registration = {k: v for k, v in data.items() if k != "request"}
+    result = timmy_gate.execute(directory, root, "begin", run, registration)
     store = Store(directory, create=False)
     state = store.read(run)
     if state.get("packet_hash"):
@@ -63,6 +73,10 @@ def _begin(directory, root, profile, state, data):
     if project.enabled(profile):
         inputs.update(language=profile["language"], entry=profile["entry"], max_client_bytes=project.MAX_CLIENT_BYTES,
                       requirements=_process_requirements(state["requirements"]))
+        if interface:
+            inputs["public_interface"] += "\nAuthor's proposed calls:\n" + interface
+        if state.get("clarification"):
+            inputs["clarification"] = state["clarification"]
         record = {"status": "BLOCKED", "packet_hash": None}
     try:
         packet = isolated_tester.generate(inputs, record=record) if record is not None else isolated_tester.generate(inputs)
@@ -70,8 +84,12 @@ def _begin(directory, root, profile, state, data):
         if record is not None:
             record["packet_hash"] = packet_hash
         if packet.get("questions") or packet.get("gaps"):
-            return {"status": "BLOCKED", "reason": "Тестировщик запросил уточнение",
-                    "questions": packet.get("questions", []), "gaps": packet.get("gaps", [])}
+            if packet["assignment"] != state["ticket"] or len(canonical(packet)) > 16384:
+                raise ValueError("wrong assignment or oversized packet")
+            clarification = {"questions": packet.get("questions", []), "gaps": packet.get("gaps", [])}
+            if record is not None:
+                store.update(run, state["revision"], {"clarification": clarification, "tester_interface": interface})
+            return {"status": "BLOCKED", "reason": "Тестировщик запросил уточнение", **clarification}
         cases.validate(packet, state["ticket"], state["requirements"], profile)
         if snapshot.fingerprint(root, profile=profile) != state["start_tree"]:
             raise Conflict("Project changed during independent testing")
@@ -88,7 +106,8 @@ def _begin(directory, root, profile, state, data):
             store.record_tester(run, record)
             if record.get("quota_exhausted"):
                 store.update(run, state["revision"], {"tester_quota_exhausted": True})
-    store.update(run, state["revision"], {"packet_hash": packet_hash, "tester_packet": packet})
+    store.update(run, state["revision"], {"packet_hash": packet_hash, "tester_packet": packet,
+                                          "tester_interface": interface, "clarification": None})
     return result
 
 

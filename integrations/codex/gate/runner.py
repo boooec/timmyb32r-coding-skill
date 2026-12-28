@@ -14,7 +14,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from . import cases, go_cli, project, python_cli, snapshot
-from .contracts import observation
+from .contracts import canonical, observation
 
 _MAX_OUTPUT = 1024 * 1024
 _MAX_CLI_OUTPUT = 64 * 1024
@@ -271,14 +271,22 @@ class _Sandbox:
     def for_client(self, cleanup):
         return _Sandbox(self.image, self.project, cleanup, source=self.source, large_go=self.large_go)
 
-    def stage_client(self, filename, source):
+    def stage_client(self, filename, source, *, package=None):
         """Only Docker receives the source as an executable input, on its own read-only volume."""
+        if package and (self.project / package).exists():
+            raise Blocked("client package overlaps a project file")
         name = self._create(["/bin/true"], ["--volume=/client"])
         with tempfile.TemporaryDirectory(dir=self.project.parent) as directory:
             path = Path(directory) / filename
             path.write_bytes(source.encode())
             path.chmod(0o444)
             _control("cp", str(path), f"{name}:/client/{filename}")
+            if package:
+                overlay = Path(directory) / "overlay.json"
+                target = str(Path("/project") / package / filename)
+                overlay.write_bytes(canonical({"Replace": {target: f"/client/{filename}"}}))
+                overlay.chmod(0o444)
+                _control("cp", str(overlay), f"{name}:/client/overlay.json")
         return name
 
     def execute(self, command, *, build=False, built=False, client=None):

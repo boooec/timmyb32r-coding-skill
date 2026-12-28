@@ -196,6 +196,23 @@ class Workers:
     def assignment(self, agent):
         return next((item for _, item, name in self._bindings() if agent == name), None)
 
+    def ordinary_turns(self):
+        """Only an identified ordinary worker can finish from Desktop history."""
+        for launch in self.launches:
+            if launch.run or launch.client or launch.receipt != "ACCEPTED" or not launch.agent:
+                continue
+            worker = self.agents[launch.agent]
+            for turn, state in worker.turns.items():
+                if turn and state in ("active", "resumed", "finished"):
+                    yield launch.agent, turn, worker.role, state
+
+    def indexed_resume(self, agent, turn):
+        """A live Desktop turn supersedes even a finished record for the same ID."""
+        worker = self.agents[agent]
+        if worker.turns.get(turn) != "active":
+            # The index blocks review but cannot authorize a worker's tools.
+            worker.turns[turn] = "resumed"
+
     def record_identity(self, agent, role):
         """Freeze eligible launches on first evidence, even a tool call or a stop before start."""
         return self.agents.setdefault(agent, Worker(role, len(self.launches)))

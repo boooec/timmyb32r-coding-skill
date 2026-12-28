@@ -207,6 +207,9 @@ def provision(runtime, frozen, home, project, arm, participant, profile):
             "one requirement per distinct source quotation. Group cases sharing a quotation. Name the requested "
             "regression test for each new behavior. Preservation of existing files, running the tests and the "
             "review process are verified by the gate itself, outside the tester's client contract. "
+            "Give the tester callable signatures in data.interface. If it asks about an API you can choose, "
+            "clarify that field and repeat begin with the original request and unchanged requirements. "
+            "Use pause only for a decision that needs the user. "
             "Use a single read-only command at a time for inspection and apply_patch for edits. Run the "
             "checks through MCP. Pass the approved paths, check results, and instructions to the reviewers."
         )

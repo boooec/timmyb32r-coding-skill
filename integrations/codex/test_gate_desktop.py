@@ -46,6 +46,240 @@ class DesktopLaunchTests(unittest.TestCase):
             db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",
                        (call["agent_id"], call["turn_id"], call["tool_use_id"], "commandExecution", json.dumps(item)))
 
+    def index_turn(self, hooks, parent, child=None, *, status="completed", end=10, marker=True, **fields):
+        thread, turn = parent["session_id"], parent["turn_id"]
+        agent = child["agent_id"] if child else thread
+        work = child["turn_id"] if child else turn
+        db = sqlite3.connect(hooks.directory / "thread_history_1.sqlite")
+        self.addCleanup(db.close)
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS thread_turns("
+                       "thread_id, turn_id, root_turn_id, status, completed_at, PRIMARY KEY(thread_id,turn_id))")
+            db.execute("INSERT OR REPLACE INTO thread_turns VALUES (?,?,?,?,?)", (agent, work, turn, status, end))
+            if child and marker:
+                item_id = "subagent-completed-" + work
+                item = dict(type="subAgentActivity", kind="completed", id=item_id, agentThreadId=agent)
+                item.update(fields)
+                db.execute("CREATE TABLE IF NOT EXISTS thread_items(thread_id, turn_id, item_id, item_type, item_json)")
+                db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",
+                           (thread, turn, item_id, "subAgentActivity", json.dumps(item)))
+
+    def test_completed_worker_and_previous_parent_recover_before_both_reviews(self):
+        hooks = self.trace()
+        worker, (job,) = self.worker_commands(hooks)
+        self.index_command(hooks, job)
+        for name in ("first", "second"):
+            call = dict(tool_name="exec_command", tool_use_id=name, tool_input={"cmd": "make check"})
+            self.assertEqual(hooks.send("PreToolUse", **call), {})
+            self.index_command(hooks, dict(call, agent_id=hooks.root["session_id"], turn_id=hooks.root["turn_id"]))
+        self.assertIn("SubagentStop", hooks.denied_launch(REVIEWER, INITIAL))
+        parent = hooks.root.copy()
+        hooks.root["turn_id"] = "next"
+        hooks.send("UserPromptSubmit", prompt="Finish review")
+        self.index_turn(hooks, parent, worker)
+        self.assertIn("PostToolUse", hooks.denied_launch(REVIEWER, INITIAL))
+        self.index_turn(hooks, parent)
+        hooks.complete_pair(INITIAL, identified=True)
+        hooks.finish(**worker)  # Delayed real notification does not withdraw either vote.
+        self.assertIn(FINAL, hooks.send("Stop")["reason"])
+        hooks.complete_pair(FINAL, identified=True)
+        self.assertEqual(hooks.send("Stop"), {})
+        status = review_status(hooks.directory, digest(parent["session_id"]))
+        self.assertEqual((status["initial"], status["final"], status["completion"]), (2, 2, "PASS"))
+
+    def test_interrupted_previous_pair_frees_roles_without_votes(self):
+        self.check_interrupted_pair(marked=False)
+
+    def test_interrupted_previous_pair_frees_roles_with_a_marked_retry(self):
+        self.check_interrupted_pair(marked=True)
+
+    def check_interrupted_pair(self, *, marked):
+        hooks = self.trace()
+        hooks.complete_pair(INITIAL, "CHANGES")
+        if marked:
+            hooks.failed_launch(REVIEWER, INITIAL)
+            reviewer = hooks.new_agent(REVIEWER)
+            hooks.retry(REVIEWER, INITIAL, origin=reviewer)
+            hooks.send("SubagentStart", **reviewer)
+            previous = [reviewer]
+        else:
+            previous = hooks.launch_pair(INITIAL, identified=True)
+        parent = hooks.root.copy()
+        self.index_turn(hooks, parent)
+        for reviewer in previous:
+            self.index_turn(hooks, parent, reviewer, status="interrupted", marker=False)
+        self.assertIn("уже участвует", hooks.denied_launch(REVIEWER, INITIAL))
+        hooks.root["turn_id"] = "next"
+        hooks.send("UserPromptSubmit", prompt="Finish review")
+        if marked:
+            current = [hooks.new_agent(REVIEWER), hooks.new_agent(ARCHITECT)]
+            marker = hooks.retry(REVIEWER, INITIAL, origin=current[0])
+            hooks.send("SubagentStart", **current[0])
+            hooks.launch(current[1])
+        else:
+            current = hooks.launch_pair(INITIAL, identified=True)
+        for reviewer in previous:
+            hooks.finish(**reviewer)
+        status = review_status(hooks.directory, digest(parent["session_id"]))
+        self.assertEqual((status["initial"], status["final"], status["rejected_rounds"]), (0, 0, 1))
+        hooks.finish("PASS\n" + marker if marked else "PASS", **current[0])
+        hooks.finish(**current[1])
+        if marked:
+            hooks.complete_marked_pair(REVIEWER, FINAL)
+        else:
+            hooks.complete_pair(FINAL, identified=True)
+        self.assertEqual(hooks.send("Stop"), {})
+
+    def test_only_the_interrupted_previous_reviewer_turn_can_free_a_role(self):
+        for fault in ("session", "parent", "agent", "turn", "active", "end", "completed", "resumed"):
+            with self.subTest(fault=fault):
+                hooks = self.trace()
+                reviewer, _ = hooks.launch_pair(INITIAL, identified=True)
+                parent = hooks.root.copy()
+                if fault == "session":
+                    parent["session_id"] = "other"
+                if fault == "parent":
+                    parent["turn_id"] = "other"
+                if fault == "agent":
+                    reviewer["agent_id"] = "other"
+                if fault == "turn":
+                    reviewer["turn_id"] = "other"
+                self.index_turn(hooks, parent)
+                status = {"active": "inProgress", "completed": "completed"}.get(fault, "interrupted")
+                self.index_turn(hooks, parent, reviewer, status=status, end=None if fault == "end" else 10, marker=False)
+                if fault == "resumed":
+                    self.index_turn(hooks, parent, dict(reviewer, turn_id="again"),
+                                    status="inProgress", end=None, marker=False)
+                hooks.root["turn_id"] = "next"
+                hooks.send("UserPromptSubmit", prompt="Finish review")
+                self.assertIn("уже участвует", hooks.denied_launch(REVIEWER, INITIAL))
+
+    def test_indexed_resume_blocks_recovery_before_its_start_arrives(self):
+        hooks = self.trace()
+        worker, _ = self.worker_commands(hooks, 0)
+        self.index_turn(hooks, hooks.root, worker)
+        resumed = dict(worker, turn_id="resumed")
+        self.index_turn(hooks, hooks.root, resumed, status="inProgress", end=None, marker=False)
+        self.assertIn("SubagentStop", hooks.denied_launch(REVIEWER, INITIAL))
+        hooks.send("SubagentStart", **resumed)
+        self.assertIn("SubagentStop", hooks.denied_launch(REVIEWER, INITIAL))
+        self.index_turn(hooks, hooks.root, resumed)
+        hooks.complete_pair(INITIAL, identified=True)
+        hooks.complete_pair(FINAL, identified=True)
+        self.assertEqual(hooks.send("Stop"), {})
+
+    def test_only_the_completed_worker_turn_is_recovered(self):
+        hooks = self.trace()
+        worker, _ = self.worker_commands(hooks, 0)
+        self.index_turn(hooks, hooks.root, worker)
+        hooks.complete_pair(INITIAL)
+        resumed = dict(worker, turn_id="resumed")
+        hooks.send("SubagentStart", **resumed)
+        self.assertIn("SubagentStop", hooks.denied_launch(REVIEWER, INITIAL))
+        self.index_turn(hooks, hooks.root, resumed)
+        hooks.complete_pair(INITIAL)
+        hooks.complete_pair(FINAL)
+        self.assertEqual(hooks.send("Stop"), {})
+
+    def test_indexed_resume_after_recovery_invalidates_both_reviews(self):
+        for boundary, same_turn in product(("launch", "stop"), (True, False)):
+            with self.subTest(boundary=boundary, same_turn=same_turn):
+                hooks = self.trace()
+                worker, _ = self.worker_commands(hooks, 0)
+                self.index_turn(hooks, hooks.root, worker)
+                self.index_turn(hooks, hooks.root, dict(worker, agent_id="other", turn_id="parallel"),
+                                status="inProgress", end=None, marker=False)
+                hooks.complete_pair(INITIAL)
+                if boundary == "stop":
+                    hooks.complete_pair(FINAL)
+                resumed = worker if same_turn else dict(worker, turn_id="resumed")
+                self.index_turn(hooks, hooks.root, resumed, status="inProgress", end=None, marker=False)
+                if boundary == "launch":
+                    hooks.denied_launch(REVIEWER, FINAL)
+                else:
+                    self.assertEqual(hooks.send("Stop", hook_run_id="waiting")["decision"], "block")
+                status = review_status(hooks.directory, digest(hooks.root["session_id"]))
+                self.assertEqual((status["initial"], status["final"], status["busy"]), (0, 0, True))
+                hooks.send("SubagentStart", **resumed)
+                self.assertIn("SubagentStop", hooks.denied_launch(REVIEWER, INITIAL))
+                self.index_turn(hooks, hooks.root, resumed)
+                hooks.complete_pair(INITIAL)
+                hooks.complete_pair(FINAL)
+                self.assertEqual(hooks.send("Stop", hook_run_id="done"), {})
+
+    def test_completion_cannot_replace_the_first_start_or_a_second_worker_stop(self):
+        hooks = self.trace()
+        active, _ = self.worker_commands(hooks, 0)
+        child = hooks.new_agent("explorer")
+        call = hooks.pending_launch("explorer", INITIAL, identified=True)
+        hooks.send("PostToolUse", **call, tool_response={"task_name": call["tool_input"]["task_name"]})
+        self.index_turn(hooks, hooks.root, child)
+        db = sqlite3.connect(hooks.directory / "thread_history_1.sqlite")
+        self.addCleanup(db.close)
+        item = dict(type="subAgentActivity", kind="started", id=call["tool_use_id"], agentThreadId=child["agent_id"])
+        with db:
+            db.execute("INSERT INTO thread_items VALUES (?,?,?,?,?)",
+                       (hooks.root["session_id"], hooks.root["turn_id"], item["id"], item["type"], json.dumps(item)))
+        self.assertIn("SubagentStart", hooks.denied_launch(REVIEWER, INITIAL))
+        hooks.send("SubagentStart", **child)
+        self.assertIn("SubagentStop", hooks.denied_launch(REVIEWER, INITIAL))
+        hooks.finish(**active)
+        hooks.complete_pair(INITIAL)
+
+    def test_stop_rechecks_a_late_exit_after_the_worker_finished(self):
+        hooks = self.trace()
+        worker, (job,) = self.worker_commands(hooks)
+        self.index_turn(hooks, hooks.root, worker)
+        self.assertIn("PostToolUse", hooks.send("Stop", hook_run_id="waiting")["reason"])
+        self.index_command(hooks, job, status="failed", exitCode=1)
+        self.assertIn("spawn_agent", hooks.send("Stop", hook_run_id="retry")["reason"])
+        hooks.complete_pair(INITIAL)
+
+    def test_worker_stop_needs_matching_desktop_evidence(self):
+        for fault in ("session", "worker", "turn", "marker", "kind", "id", "agent", "type", "running", "end"):
+            with self.subTest(fault=fault):
+                hooks = self.trace()
+                worker, _ = self.worker_commands(hooks, 0)
+                parent = dict(hooks.root, session_id="unrelated") if fault == "session" else hooks.root
+                child = dict(worker, **{"worker": dict(agent_id="other"), "turn": dict(turn_id="earlier")}.get(fault, {}))
+                fields = {"marker": dict(marker=False), "kind": dict(kind="started"), "id": dict(id="other"),
+                          "agent": dict(agentThreadId="other"), "type": dict(type="agentMessage"),
+                          "running": dict(status="inProgress"), "end": dict(end=None)}
+                self.index_turn(hooks, parent, child, **fields.get(fault, {}))
+                self.assertIn("SubagentStop", hooks.denied_launch(REVIEWER, INITIAL))
+
+    def test_completed_worker_neither_stops_a_process_nor_counts_as_a_review(self):
+        hooks = self.trace()
+        worker, (job,) = self.worker_commands(hooks)
+        hooks.send("PostToolUse", **job, tool_response={"session_id": 47})
+        self.index_command(hooks, job)
+        self.index_turn(hooks, hooks.root, worker)
+        self.assertIn("PostToolUse", hooks.denied_launch(REVIEWER, INITIAL))
+        poll = dict(worker, tool_name="write_stdin", tool_use_id="poll", tool_input={"session_id": 47, "chars": ""})
+        hooks.send("PreToolUse", **poll)
+        hooks.send("PostToolUse", **poll, tool_response={"exit_code": 0})
+        reviewer = hooks.new_agent(REVIEWER)
+        hooks.launch(reviewer)
+        self.index_turn(hooks, hooks.root, reviewer)
+        self.assertIn("SubagentStop", hooks.send("Stop")["reason"])
+        self.assertEqual(review_status(hooks.directory, digest(hooks.root["session_id"]))["initial"], 0)
+
+    def test_old_parent_needs_the_original_command_exit(self):
+        hooks = self.trace()
+        call = dict(tool_name="exec_command", tool_use_id="old", tool_input={"cmd": "make check"})
+        self.assertIn("PostToolUse", hooks.send("PreToolUse", **call)["hookSpecificOutput"]["additionalContext"])
+        parent = hooks.root.copy()
+        self.index_turn(hooks, parent)
+        self.index_command(hooks, dict(call, agent_id=parent["session_id"], turn_id="different"))
+        hooks.root["turn_id"] = "next"
+        hooks.send("UserPromptSubmit", prompt="Finish review")
+        self.assertIn("PostToolUse", hooks.denied_launch(REVIEWER, INITIAL))
+        self.index_command(hooks, dict(call, agent_id=parent["session_id"], turn_id=parent["turn_id"]))
+        hooks.complete_pair(INITIAL)
+        hooks.send("PostToolUse", **call, turn_id=parent["turn_id"], tool_response={"session_id": 9})
+        self.assertIn("PostToolUse", hooks.denied_launch(REVIEWER, INITIAL))
+        self.assertEqual(review_status(hooks.directory, digest(parent["session_id"]))["initial"], 0)
+
     def test_worker_stop_recovers_three_missing_posts_before_both_reviews(self):
         hooks = self.trace()
         worker, calls = self.worker_commands(hooks, 3)
@@ -88,10 +322,13 @@ class DesktopLaunchTests(unittest.TestCase):
         self.assertEqual(hooks.send("PreToolUse", **launch), {})
         hooks.send("SubagentStart", **worker)
         hooks.send("PostToolUse", **launch, tool_response=worker)
+        self.index_turn(hooks, hooks.event, worker)
+        hooks.denied(hooks.launch(REVIEWER))
+        self.assertIn("SubagentStop", review_status(hooks.directory, digest(hooks.event["session_id"]))["reason"])
         call = dict(worker, tool_name="Bash", tool_use_id="job", tool_input={"command": "make check"})
         self.assertEqual(hooks.send("PreToolUse", **call), {})
         self.index_command(hooks, call)
-        with patch("review_hook.worker_exits", side_effect=AssertionError):
+        with patch("review_hook.command_exits", side_effect=AssertionError):
             hooks.finish(worker)
             hooks.denied(hooks.launch(REVIEWER))
         hooks.send("PostToolUse", **call, tool_response={"exit_code": 0})

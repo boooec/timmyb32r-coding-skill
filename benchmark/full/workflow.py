@@ -52,7 +52,8 @@ def _external_grade(output, task, number, files):
 
 def _protected_tests(before, after):
     return sorted(name for name, data in before.items()
-                  if (name.endswith("_test.go") or Path(name).name.startswith("test_")) and after.get(name) != data)
+                  if (name.endswith("_test.go") or Path(name).name.startswith("test_")
+                      or "testdata" in Path(name).parts[:-1]) and after.get(name) != data)
 
 
 def _artifacts(output, path):
@@ -101,7 +102,8 @@ def _evaluate(output, task, arm, number, folder, local, budget, stage, receipt, 
             if grade["passed"] and grade["own"]:
                 row["status"] = "passed"
             elif not grade["passed"]:
-                row["reason"] = "Провалена внешняя приёмка"
+                row["reason"] = ("Ошибка сборки внешних проверок" if grade["details"].get("build_failures")
+                                 else "Провалена внешняя приёмка")
             else:
                 row["reason"] = "Провалены собственные тесты или изменены прежние тесты"
         design = _judge(folder, local, budget, stage["prompt"], before, after)
@@ -192,6 +194,10 @@ def run_chain(output, plan, task, arm, local, budget):
             if session is None:
                 project = root / f"restored-{number}"
                 _restore(project, after)
+            result = candidate["receipt"]["result"]
+            if result["status"] == "PAUSED":
+                # The saved receipt is terminal for this unattended worker, not a verdict.
+                raise records.Interrupted(f"Этап {number} ожидает ответа пользователя. {result['question']!r}")
             if candidate.get("quota") == "interrupted":
                 raise records.Interrupted(f"Квота исчерпана во время вызова {task['id']} / {arm} / {number}")
             previous = records.once(

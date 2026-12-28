@@ -268,6 +268,71 @@ class GateMcpTests(unittest.TestCase):
         self.send("SessionEnd")
         self.assertEqual(decode(path.read_bytes())["attempts"], attempts)
 
+    def price_baseline(self):
+        self.mock("gate.runner.run", lambda *args, **kwargs: [
+            observation("build", "PASS", "built"),
+            observation("tests", "PASS", {"discovered": ["test_smoke.Smoke.test_import"]}),
+            observation(self.case["case"], "FAIL", {"observed": {"exit": 0, "stdout_sha256": digest("7")}}),
+        ])
+
+    def test_project_clarification_keeps_the_contract_and_unblocks_freeze(self):
+        self.project_prompt()
+        status = dict(action="status", run=self.run_id)
+        freeze = dict(action="freeze", run=self.run_id)
+        public = self.invoke(status)["contract"]["public_interface"]
+        questions = ["How is tax configured?"]
+        gaps = ["The tax rate is missing."]
+        interface = "price.total(7) uses the configured tax of 2."
+
+        def generate(request, *, record):
+            self.assertEqual(request["prompt"], self.prompt)
+            self.assertIn(public, request["public_interface"])
+            if self.tester.call_count == 1:
+                return dict(assignment=request["assignment"], gaps=gaps, questions=questions, cases=[])
+            self.assertIn(interface, request["public_interface"])
+            for detail in gaps + questions:
+                self.assertIn(detail, canonical(request).decode())
+            return dict(assignment=request["assignment"], gaps=[], questions=[], cases=[self.case])
+
+        self.tester.side_effect = generate
+        self.assertEqual(self.invoke(self.begin)["status"], "BLOCKED")
+        self.assertEqual(self.invoke(freeze)["status"], "BLOCKED")
+        self.denied(self.send("PreToolUse", **self.call({}, "apply_patch")))
+        pending = self.invoke(status)
+        self.assertEqual(pending["next"], "begin")
+        self.assertEqual(pending["questions"], questions)
+        self.assertEqual(pending["gaps"], gaps)
+        clarified = dict(self.begin, data=dict(self.begin["data"], interface=interface))
+        self.assertEqual(self.invoke(clarified)["status"], "PASS")
+        self.assertTrue(self.invoke(clarified)["reuse_packet"])
+        self.assertEqual(self.tester.call_count, 2)
+        self.assertEqual(self.invoke(status)["next"], "freeze")
+        self.price_baseline()
+        self.assertEqual(self.invoke(freeze)["cases"], [self.case])
+        self.assertEqual(self.store.read(self.run_id)["frozen"]["requirements"], [self.requirement])
+        self.assertEqual(self.send("PreToolUse", **self.call({}, "apply_patch")), {})
+
+    def test_project_clarification_cannot_change_requirements_or_a_recorded_packet(self):
+        self.project_prompt()
+        self.tester.side_effect = lambda request, **kwargs: dict(
+            assignment=request["assignment"], gaps=["Need a signature."], questions=[], cases=[])
+        self.assertEqual(self.invoke(self.begin)["status"], "BLOCKED")
+        original = self.store.read(self.run_id)
+        data = self.begin["data"]
+        updated = dict(data, interface="price.total(amount: int) -> int")
+        for invalid in (dict(data, interface="  "), dict(updated, requirements=[dict(self.requirement, expect="8")])):
+            self.assertEqual(self.invoke(dict(self.begin, data=invalid))["status"], "BLOCKED")
+        self.assertEqual(self.store.read(self.run_id)["requirements"], original["requirements"])
+        self.tester.assert_called_once()
+        self.tester.side_effect = lambda request, **kwargs: dict(
+            assignment=request["assignment"], cases=[self.case], gaps=[], questions=[])
+        self.assertEqual(self.invoke(dict(self.begin, data=updated))["status"], "PASS")
+        admitted = self.store.read(self.run_id)["tester_packet"]
+        changed = dict(self.begin, data=dict(data, interface="price.total(amount: int) -> str"))
+        self.assertEqual(self.invoke(changed)["status"], "BLOCKED")
+        self.assertEqual(self.store.read(self.run_id)["tester_packet"], admitted)
+        self.assertEqual(self.tester.call_count, 2)
+
     def test_project_tester_quota_refusal_prevents_a_second_paid_attempt(self):
         self.project_prompt()
 
@@ -874,6 +939,56 @@ class Price(unittest.TestCase):
         other = re.search(r"Quality Gate R=(\w+)", context)[1]
         review = self.invoke(dict(action="status", run=other))["review"]
         self.assertEqual((review["findings"], review["initial"], review["final"]), ([], 0, 0))
+
+    def test_resume_rejects_a_different_interface_before_claiming_the_pause(self):
+        self.check_paused_interface(frozen=True)
+
+    def test_resume_before_freeze_keeps_the_accepted_interface_and_packet(self):
+        self.check_paused_interface(frozen=False)
+
+    def test_resume_before_freeze_replaces_a_packet_that_passed_on_the_baseline(self):
+        self.check_paused_interface(frozen=False, replace=True)
+
+    def check_paused_interface(self, *, frozen, replace=False):
+        self.project_prompt()
+        self.tester.side_effect = lambda request, **kwargs: dict(
+            assignment=request["assignment"], gaps=[], questions=[], cases=[self.case])
+        if replace:
+            original = self.case
+            self.case = dict(original, args=["import price\nprint(price.total(9))"])
+        else:
+            self.price_baseline()
+        self.begin["data"]["interface"] = "price.total(amount: int) -> int"
+        if frozen:
+            self.submit_candidate()
+        else:
+            self.assertEqual(self.invoke(self.begin)["status"], "PASS")
+        question = "Which currency?"
+        pause = dict(action="pause", run=self.run_id, data={"requirement": "C1", "question": question})
+        self.assertEqual(self.invoke(pause)["status"], "PAUSED")
+        self.assertEqual(self.send("Stop", last_assistant_message=question), {})
+        self.event["turn_id"] = "next"
+        context = self.send("UserPromptSubmit", prompt=self.prompt)["hookSpecificOutput"]["additionalContext"]
+        successor = re.search(r"Quality Gate R=(\w+)", context)[1]
+        data = dict(self.begin["data"], continue_from=self.run_id)
+        changed = dict(data, interface="price.total(amount: int) -> str")
+        self.assertEqual(self.invoke(dict(self.begin, run=successor, data=changed))["status"], "BLOCKED")
+        self.assertFalse(self.store.read(self.run_id)["continued_by"])
+        begin = dict(self.begin, run=successor, data=data)
+        accepted = self.invoke(begin)
+        self.assertTrue(accepted["reuse_packet"])
+        self.tester.assert_called_once()
+        freeze = dict(action="freeze", run=successor)
+        if replace:
+            blocked = self.invoke(freeze)
+            self.assertEqual(blocked["status"], "BLOCKED")
+            self.assertIn("did not distinguish the baseline", blocked["reason"])
+            self.denied(self.send("PreToolUse", **self.call({"patch": "*** Begin Patch\n*** End Patch"}, "apply_patch")))
+            self.case = original
+            self.price_baseline()
+            self.assertNotEqual(self.invoke(begin)["ticket"], accepted["ticket"])
+            self.assertEqual(self.tester.call_count, 2)
+        self.assertEqual(self.invoke(freeze)["cases"], [self.case])
 
     def test_pause_resume_reuses_packet_and_original_baseline(self):
         self.invoke(self.submit_candidate())

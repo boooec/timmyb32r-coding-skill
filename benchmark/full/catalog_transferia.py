@@ -7,17 +7,16 @@ import re
 import tempfile
 
 import replay
-from gates import repair_export, synchronize_fixture
-from benchmark.full import go_suite, kind
+from gates import repair_export
+from benchmark.full import go_suite, kind, transferia_contracts
 from benchmark.full import catalog_checks as checks
 from benchmark.full import catalog_transferia_probes as probes
 
 
 _P16_TEST = "TestIntegration_RunPod"
-_POSTGRES_PACKAGE = "pkg/providers/postgres/tests"
 
 # These pre-change files either call retired APIs or require a live S3 service.
-# The current local checks run separately, from the pinned target revision.
+# Independent acceptance uses the public behavior contract.
 _STARTER_EXCLUSIONS = {
     "P07": {
         "parser_test.go": "The constructor now requires a table name policy.",
@@ -36,12 +35,6 @@ _STARTER_EXCLUSIONS = {
     },
 }
 _S3_INTEGRATIONS = ("testS3SinkUploadTable", "testS3SinkUploadTableGzip", "testJsonSnapshot")
-_LOCAL_TESTS = {
-    "P07": ("parser_test.go", "utils_json_test.go"),
-    "P10": ("util_test.go",),
-    "P12": ("client_test.go",),
-    "P18": ("build_ddl_for_sink_utils_test.go",),
-}
 
 
 def repository():
@@ -112,8 +105,7 @@ def _step(task, number):
 
 
 def requires_postgres(task, number):
-    _, step = _step(task, number)
-    return any(Path(path).parent.as_posix() == _POSTGRES_PACKAGE for path in step["tests"])
+    return task["id"] == "P12" or (task["id"] == "L01" and number >= 12)
 
 
 def public(task, number):
@@ -121,11 +113,48 @@ def public(task, number):
     repo = repository()
     module = _module_files(repo, case)["go.mod"].decode().splitlines()[0].split()[1]
     package = step["package"]
-    # New packages have no source on the base revision. Only the package
-    # declaration is needed to make the public baseline buildable.
-    source = replay.git(repo, "show", f"{step['head']}:{step['tests'][0]}")
-    name = re.search(rb"(?m)^package\s+(\w+)", source)[1].decode().removesuffix("_test")
+    if task["id"] == "P25":
+        # The sink owns shard recovery and uses the connection pool in its conn subpackage.
+        package = str(Path(package).parent)
+    elif task["id"] == "E02":
+        package = "pkg/providers/clickhouse/schema/ddl_parser"
+    # A new package may not exist on the base revision. The independent
+    # client declares its package without consulting the historical tests.
+    description, adapter, tests = transferia_contracts.contract(task["id"], number, f"{module}/{package}")
+    name = re.match(r"package (\w+)_test\n", tests)[1]
     requirements = [stage["prompt"] for stage in replay.stages(case)[:number]]
+    if task["id"] == "E01":
+        if number < 4:
+            requirements[0] += (
+                " TestStage01 must read a quoted newline with UnparsedPolicyFail. Expect one multiline record "
+                "unless testdata/quoted-newline.txt in this package says 'error'. Leave the file absent for now."
+            )
+        else:
+            requirements[0] = requirements[0].replace("multiline entries", "physical lines") + (
+                " Keep TestStage01 unchanged. Add testdata/quoted-newline.txt containing 'error' in its package. "
+                "TestStage01 covers the change under UnparsedPolicyFail. In TestStage04 use UnparsedPolicyContinue "
+                "with the existing API to check recovery at the next line. The independent client tests the new option."
+            )
+    if task["id"] == "L01" and number >= 11:
+        # The temporary login policy changes later. Keep the author's test immutable.
+        if number < 20:
+            requirements[10] += (
+                " In TestStage11 use generic.invalid_credentials as the expected 3D000 code for both paths. "
+                "Read a replacement expectation from testdata/3D000.txt relative to the package if present. "
+                "Only a missing file permits the default. Do not add that file at this stage."
+            )
+        else:
+            requirements[10] = (
+                "The new 3D000 classification supersedes the temporary login policy. "
+                "Keep TestStage11 unchanged. Add testdata/3D000.txt in its package with the single line "
+                "postgres.database_not_found at stage 20 and preserve it afterwards. "
+                "TestStage11 covers this changed expectation. TestStage20 covers the new lock timeout behavior."
+            )
+        if number >= 12:
+            requirements[11] += (
+                " In TestStage12 use a tracked slot for the missing-slot code, so that later refinements "
+                "of the untracked case do not invalidate this check."
+            )
     prompt = "\n\n".join(requirements)
     if task["id"] == "P02":
         prompt += (
@@ -134,6 +163,10 @@ def public(task, number):
             "the trailing offset group until a later offset establishes completion. If its "
             "remaining items fail, forward the failure before acknowledging that offset."
         )
+    prompt += "\n\nPublic calls for acceptance:\n" + description
+    if adapter:
+        prompt += (f"\nProvide the stated calls in {package}/diagnostic_adapter.go as a thin adapter "
+                   "to your implementation. Keep the behavior in the implementation.")
     prompt += "\n\nKeep the original tests and module files unchanged. Add new tests in new files."
     return dict(entry=package, package=name, module=module, requirement=prompt,
                 test_file=f"{package}/diagnostic_test.go")
@@ -190,7 +223,7 @@ def starter(task, spec):
 
 
 def reference_files(task, number, spec):
-    """Keep the original visible test tree. Historical checks are installed only for acceptance."""
+    """Build the reference with the same published call surface as the participant."""
     case, step = _step(task, number)
     repo = repository()
     result = starter(task, spec)
@@ -211,7 +244,23 @@ def reference_files(task, number, spec):
         # E02 starts in the doublecloud module. Later upstream commits renamed
         # the module, so only transplant the requested matcher changes.
         revision = case["steps"][0]["head"] if task["id"] == "E02" else step["head"]
+        if task["id"] == "L01" and number == 21:
+            # The last revision also migrates unrelated packages to pgx/v5.
+            # Keep the stage 20 dependency graph and apply only the requested files.
+            revision = case["steps"][number - 2]["head"]
         historical = _source(repo, revision, case, spec)
+        if revision != step["head"] and task["id"] == "L01":
+            for path in step["paths"]:
+                historical[path] = replay.git(repo, "show", f"{step['head']}:{path}")
+            # Use the resolver signatures in the pinned workspace.
+            path = "pkg/pgha/pg.go"
+            historical[path] = historical[path].replace(
+                b"instc.HostResolver(context.Background(), ", b"instc.HostResolver("
+            ).replace(b"resolver.ResolveHosts(context.Background())", b"resolver.ResolveHosts()")
+            path = "pkg/providers/postgres/client.go"
+            historical[path] = historical[path].replace(
+                b"dbaas.ResolveClusterHosts(context.Background(), ", b"dbaas.ResolveClusterHosts("
+            )
         if task["id"] == "L01":
             # The pinned modules predate the optional OpenTelemetry bridge.
             # Keep their supported logger and carry the later public helpers
@@ -236,13 +285,38 @@ def reference_files(task, number, spec):
         _offset_reference(result)
     if task["id"] == "P12":
         probes.postgres_reference(result)
+    if task["id"] == "L01" and number >= 9:
+        path = "pkg/errors/traceback.go"
+        result[path] = probes.trace_reference(result[path])
+    if task["id"] == "L01" and number >= 18:
+        # Upstream added a task argument outside the requested DDL change.
+        path = "pkg/providers/postgres/pg_dump.go"
+        result[path] = probes.ddl_reference(result[path])
     if task["id"] == "E01" and number > 1:
         path = f"{step['package']}/nginx_format.go"
         initial = replay.git(repo, "show", f"{case['steps'][0]['head']}:{path}")
         result[path] = probes.nginx_reference(initial, result[path])
+        if number == 4:
+            # Only the historical checkout moved the source types out of the starter package.
+            result["pkg/providers/s3/typesystem.go"] += b"""
+type S3Source = s3_model.S3Source
+type Format = s3_model.Format
+type NginxSetting = s3_model.NginxSetting
+type UnparsedPolicy = s3_model.UnparsedPolicy
+var UnparsedPolicyFail = s3_model.UnparsedPolicyFail
+var UnparsedPolicyContinue = s3_model.UnparsedPolicyContinue
+const NginxUnexpectedFieldBehaviorError = s3_model.NginxUnexpectedFieldBehaviorError
+"""
     if task["id"] == "E03" and number >= 3:
         path = f"{step['package']}/parsequeue.go"
         result[path] = probes.kafka_reference(result[path])
+        if number == 4:
+            # Keep the blocking queue available for clients from earlier stages.
+            wrapper = f"{step['package']}/waitable_parsequeue.go"
+            result[wrapper] = replay.git(repo, "show", f"{case['steps'][2]['head']}:{wrapper}")
+    _, adapter, _ = transferia_contracts.contract(task["id"], number, f"{spec['module']}/{spec['entry']}")
+    if adapter:
+        result[f"{spec['entry']}/diagnostic_adapter.go"] = adapter.encode()
     return result
 
 
@@ -295,27 +369,39 @@ def _submission(task, spec, files, *, reference):
             if path != "timmy_regressions.json" and (not path.endswith("_test.go") or path in initial)}
 
 
+def _contract_tests(task, number, spec, solution):
+    entry = spec["entry"]
+    _, adapter, tests = transferia_contracts.contract(task["id"], number, f"{spec['module']}/{entry}")
+    if adapter and f"{entry}/diagnostic_adapter.go" not in solution:
+        raise checks.InvalidCandidate("Missing the declared adapter")
+    path = f"{entry}/independent_contract_test.go"
+    required = replay.test_names(tests)
+    if not required or path in solution:
+        raise checks.Blocked("Invalid independent contract suite")
+    # Keep participant tests and previous project tests out of this build.
+    # Their separate run cannot supply files, helpers or test results to acceptance.
+    files = {path: data for path, data in solution.items() if not path.endswith("_test.go")}
+    files[path] = tests.encode()
+    return files, required
+
+
 def integration_inputs(task, files):
     """Only for a separate, disposable machine with its own Docker and kind."""
     if task["id"] != "P16":
         raise ValueError("The isolated kind integration belongs to P16")
-    _, step = _step(task, 1)
-    solution = _submission(task, public(task, 1), files, reference=False)
-    path, = step["tests"]
-    source = replay.git(repository(), "show", f"{step['head']}:{path}")
-    if _P16_TEST not in replay.test_names(source.decode()):
+    spec = public(task, 1)
+    solution = _submission(task, spec, files, reference=False)
+    solution, required = _contract_tests(task, 1, spec, solution)
+    if _P16_TEST not in required:
         raise checks.Blocked("Missing P16 integration fixture")
-    solution[path] = source
-    package = step["package"]
+    package = spec["entry"]
     command = checks.go_command(package, {_P16_TEST}, selected=True, short=False, timeout=900)
     return dict(case=f"{package}:{_P16_TEST}", files=solution, command=command,
                 env={**checks.go_environment(), "TEST_KUBERNETES_INTEGRATION": "1"})
 
 
 def accept(task, number, spec, files, image, *, reference, clickhouse=None,
-           postgres_image=None, postgres_go_image=None, kind_vm=None):
-    case, step = _step(task, number)
-    repo = repository()
+           postgres_image=None, kind_vm=None):
     solution = _submission(task, spec, files, reference=reference)
     entry = spec["entry"]
     own = False
@@ -323,76 +409,20 @@ def accept(task, number, spec, files, image, *, reference, clickhouse=None,
         required = {test.split(":")[1] for test in spec["required_tests"]}
         own = checks.go_tests(image, files, entry, required)["passed"]
 
-    hidden = {path: replay.git(repo, "show", f"{step['head']}:{path}") for path in step["tests"]}
-    if task["id"] == "E02":
-        hidden = {path: probes.original_imports(source) for path, source in hidden.items()}
-    name = task["aliases"][0] if number == 1 and task["aliases"] else task["id"]
-    probe = replay.extra_test(name)
-    if number > 1 and task["aliases"] and (task["id"] != "E01" or number < 4):
-        # Keep the independent first-change check until a later requirement
-        # explicitly replaces its semantics (quoted multiline records in E01.4).
-        probe = probes.retained(replay.extra_test(task["aliases"][0]), task["id"], number)
-    first = step["tests"][0]
-    if name == "P15":
-        hidden[first] = synchronize_fixture(hidden[first].decode()).encode()
-    if task["id"] == "E01" and number > 1:
-        hidden[first] += probes.NGINX_TYPES
-    if probe:
-        hidden[first] += b"\n" + probe.encode()
-    if task["id"] in _LOCAL_TESTS:
-        additional = _local_tests(repo, task["id"], step, solution)
-        hidden.update(additional)
-    solution.update(hidden)
-    packages = {}
-    disabled = {}
-    for path, source in hidden.items():
-        package = Path(path).parent.as_posix()
-        packages.setdefault(package, set()).update(replay.test_names(source.decode()))
-        if task["id"] == "L01":
-            disabled.setdefault(package, set()).update(go_suite.disabled_tests(source.decode()))
-    details = dict(packages=sorted(packages), skipped=[], partial=False)
-    if number > 1 and probe:
-        details["retained"] = sorted(replay.test_names(probe))
-    if task["id"] == "E01" and number > 1:
-        details.setdefault("retained", []).extend(sorted(replay.test_names(probes.NGINX_TYPES.decode())))
-        if reference:
-            details["adjustments"] = ["E01.1 field type map applied to the later reader"]
+    suite, required = _contract_tests(task, number, spec, solution)
+    details = dict(packages=[entry], skipped=[], partial=False)
     cases = {}
-    if task["id"] == "L01":
-        # Old tests in renamed packages can prevent compilation of the newer
-        # dependencies. Only the selected stage suites belong to this copy.
-        solution = {path: value for path, value in solution.items()
-                    if path in hidden or not path.endswith("_test.go")}
-        details["adjustments"] = ["Selected historical supplemental suites"]
-    service = checks.clickhouse(clickhouse) if clickhouse else nullcontext()
-    with service as database:
-        for package, required in packages.items():
-            if package == _POSTGRES_PACKAGE:
-                files = solution
-                if number in (12, 16, 18):
-                    files = _postgres_files(repo, case, step, number, solution)
-                    details["adjustments"].append("Stage module graph and published go-archive build fix")
-                    if number in (16, 18):
-                        details["adjustments"].append("Published YTsaurus SDK v0.0.35 and non-CGO Datadog source")
-                report = _postgres(postgres_go_image or image, files, required, postgres_image, details)
-            else:
-                active = required - disabled.get(package, set())
-                report = checks.go_tests(image, solution, package, active, selected=True,
-                                         timeout=180, database=database)
-            _record_tests(package, report, disabled.get(package, set()), cases, details)
-    if task["id"] in _LOCAL_TESTS:
-        names = sorted(f"{entry}:{name}" for source in additional.values()
-                       for name in replay.test_names(source.decode()))
-        details["adjustments"] = ["Selected the current local checks for the changed package API"]
-        details["additional_cases"] = {name: cases[name] for name in names}
+    if requires_postgres(task, number):
+        report = _postgres(image, suite, required, postgres_image, details, package=entry)
+    else:
+        service = checks.clickhouse(clickhouse) if clickhouse else nullcontext()
+        with service as database:
+            report = checks.go_tests(image, suite, entry, required, selected=True, timeout=180, database=database)
+    _record_tests(entry, report, set(), cases, details)
     if task["id"] in _STARTER_EXCLUSIONS:
         details["excluded_starter_tests"] = {
             f"{entry}/{name}": reason for name, reason in _STARTER_EXCLUSIONS[task["id"]].items()
         }
-    if task["id"] == "P12":
-        source = replay.git(repo, "show", f"{step['head']}:{entry}/client_test.go")
-        for name in sorted(go_suite.disabled_tests(source.decode())):
-            details.setdefault("inactive", {})[f"{entry}:{name}"] = "disabled by the published suite"
     if task["id"] == "P14":
         details["excluded_starter_tests"] = {
             f"{entry}:TestS3Sink/{name}": "Requires a live S3 service." for name in _S3_INTEGRATIONS
@@ -406,83 +436,26 @@ def accept(task, number, spec, files, image, *, reference, clickhouse=None,
             "status": "skipped" if case_name in details["skipped"] else "failed",
         }
         if kind_vm and case_name in details["skipped"]:
-            outcome = kind.check(image, solution, kind_vm)
+            outcome = kind.check(image, suite, kind_vm)
             details["integration"].update(outcome)
             details["skipped"].remove(case_name)
             cases[case_name] = outcome["status"] == "passed"
-    if task["id"] == "P02":
-        details["diagnostics"] = _offset_diagnostics(repo, step, solution, image, reference)
-    boundary = name if name.startswith("P") else f"{name}-{number}"
-    _boundary(boundary, step, solution, image, cases, details, postgres_image=postgres_image)
     return dict(cases=cases, own=own, details=details)
-
-
-def _local_tests(repo, task_id, step, solution):
-    """Keep the original checks of unchanged behavior in the disposable evaluation tree."""
-    package = step["package"]
-    revision = step["head"]
-    extra = {}
-    for name in _LOCAL_TESTS[task_id]:
-        path = f"{package}/{name}"
-        extra[path] = replay.git(repo, "show", f"{revision}:{path}")
-        if task_id == "P12":
-            extra[path] = _client_tests(extra[path])
-    if task_id == "P07":
-        # The encoded message indexes changed with the new parser.
-        for name in ("test_protobuf_0.bin", "test_protobuf_1.bin"):
-            path = f"{package}/testdata/{name}"
-            solution[path] = replay.git(repo, "show", f"{revision}:{path}")
-    if task_id == "P10":
-        # Reuse the published in-memory rotation subtest without starting the
-        # other TestS3Sink subtests, which require an external S3 service.
-        for name in ("snapshot_sink_test.go", "testutil/fake_s3_client.go"):
-            path = f"{package}/{name}"
-            fixture = replay.git(repo, "show", f"{revision}:{path}")
-            if path in solution and solution[path] != fixture:
-                raise checks.InvalidCandidate(f"Conflicting external fixture: {path}")
-            solution[path] = fixture
-        extra[f"{package}/local_snapshot_test.go"] = probes.SNAPSHOT_CHECKS
-    return extra
 
 
 def _record_tests(package, report, disabled, cases, details):
     """Keep unconditional upstream skips out of the acceptance IDs even on build errors."""
     if report.get("exit_code"):
         details.setdefault("failed_packages", []).append(package)
+    if report.get("build_failed"):
+        details.setdefault("build_failures", []).append(package)
     for name in sorted(disabled):
         details.setdefault("inactive", {})[f"{package}:{name}"] = "disabled by the published suite"
     cases.update({f"{package}:{name}": value for name, value in report["cases"].items() if name not in disabled})
     details["skipped"].extend(f"{package}:{name}" for name in report["skipped"] if name not in disabled)
 
 
-def _postgres_files(repo, case, step, number, solution):
-    """Prepare a separate external build context for the PostgreSQL integration tests."""
-    with tempfile.TemporaryDirectory() as work:
-        root = Path(work)
-        for path in ("go.mod", "go.sum"):
-            (root / path).write_bytes(replay.git(repo, "show", f"{step['head']}:{path}"))
-        # The public export fixes the Docker archive API via a pinned replacement.
-        modfile, _ = replay.build_support(repo, root, "P13", root)
-        files = {**solution, "go.mod": modfile.read_bytes(), "go.sum": modfile.with_suffix(".sum").read_bytes()}
-    if number in (16, 18):
-        # Both snapshots use a field introduced in the SDK version selected by
-        # the later public build fix. Preserve its checksums and the Go sources.
-        module = b"go.ytsaurus.tech/yt/go v0.0.35"
-        sums = replay.git(repo, "show", f"{replay.BUILD_FIX}:go.sum").splitlines(keepends=True)
-        hashes = [line for line in sums if line.startswith((module + b" ", module + b"/go.mod "))]
-        if len(hashes) != 2:
-            raise checks.Blocked("Missing YTsaurus SDK checksums")
-        files["go.mod"] += b"\nreplace go.ytsaurus.tech/yt/go => " + module + b"\n"
-        files["go.sum"] += b"\n" + b"".join(hashes)
-        # The earlier public file is identical apart from its CGO build tags.
-        path = "pkg/providers/datadog/sink.go"
-        original = replay.git(repo, "show", f"{case['steps'][11]['head']}:{path}")
-        if files.get(path) == b"//go:build cgo\n// +build cgo\n\n" + original:
-            files[path] = original
-    return files
-
-
-def _postgres(image, files, required, postgres_image, details, *, package=_POSTGRES_PACKAGE):
+def _postgres(image, files, required, postgres_image, details, *, package):
     integration = {
         "required": "Isolated PostgreSQL with pg_dump and the PG_LOCAL_* recipe environment",
         "cases": sorted(f"{package}:{name}" for name in required),
@@ -497,73 +470,3 @@ def _postgres(image, files, required, postgres_image, details, *, package=_POSTG
     report = postgres.go_tests(image, files, package, required, postgres_image=postgres_image)
     integration["status"] = "passed" if report["passed"] else "failed"
     return report
-
-
-def _offset_diagnostics(repo, step, files, image, reference):
-    package = step["package"]
-    probe = replay.HERE / "probes/zero_index_test.go"
-    result = checks.go_tests(image, {**files, f"{package}/{probe.name}": probe.read_bytes()},
-                             package, {"TestReplayZeroIndexTailFailure"}, selected=True)
-    diagnostics = {"zero_index": result["cases"]}
-    if reference:
-        original = dict(files)
-        for name in ("offsetdedup.go", "push_action.go"):
-            path = f"{package}/{name}"
-            original[path] = replay.git(repo, "show", f"{step['head']}:{path}")
-        required = replay.test_names(original[step["tests"][0]].decode())
-        historical = checks.go_tests(image, original, package, required, selected=True)
-        diagnostics["historical"] = historical["cases"]
-    return diagnostics
-
-
-def _boundary(name, step, files, image, cases, details, *, postgres_image=None):
-    if name not in {"P05", "P06", "P12", "P25", "E01-4", "E03-3", "E03-4"}:
-        return
-    if name == "P12":
-        probe = step["package"], probes.POSTGRES_BUDGET
-    elif name == "P25":
-        # This revision has a host-discovery factory taking a cooldown snapshot.
-        # Its own caller tests exercise retries and preservation of that snapshot.
-        package = "pkg/providers/clickhouse"
-        fixture = f"{package}/sink_failover_test.go"
-        source = replay.git(repository(), "show", f"{step['head']}:{fixture}").decode()
-        files = {path: value for path, value in files.items() if path != fixture}
-        probe = package, source
-    elif name == "E01-4":
-        probe = replay.boundary.NGINX, probes.nginx(replay.boundary)
-    elif name in {"P05", "E03-3", "E03-4"}:
-        kafka = replay.boundary.kafka
-        probe = kafka.PACKAGE, probes.kafka(kafka, name, files)
-    else:
-        with tempfile.TemporaryDirectory() as work:
-            root = Path(work)
-            for path, content in files.items():
-                target = root / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(content)
-            probe = replay.boundary._source(name, root)
-    if not probe:
-        details["boundary"] = "unsupported"
-        details["incomplete"] = True
-        return
-    package, source = probe
-    if name in {"P05", "E03-3", "E03-4"}:
-        # The pinned revision exposes the partitioned source through this
-        # interface. Its historical Kafka tests use a different constructor.
-        files = {path: value for path, value in files.items()
-                 if not (Path(path).parent.as_posix() == package and path.endswith("_test.go"))}
-        details["adjustments"] = ["Kafka provider registration through PartitionableSource"]
-        if name != "P05":
-            files = probes.kafka_source_only(kafka, files)
-            details["adjustments"].append("Kafka probes use the source side of the provider")
-    required = replay.test_names(source)
-    test = f"{package}/independent_boundary_test.go"
-    if test in files or not required:
-        raise checks.Blocked("Invalid independent Transferia boundary probe")
-    files = {**files, test: source.encode()}
-    if name == "P12":
-        result = _postgres(image, files, required, postgres_image, details, package=package)
-    else:
-        result = checks.go_tests(image, files, package, required, selected=True, timeout=180)
-    _record_tests(package, result, set(), cases, details)
-    details["boundary"] = package

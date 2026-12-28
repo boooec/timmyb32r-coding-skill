@@ -160,16 +160,14 @@ def preflight(*, transferia_only=False) -> dict:
             images = slop.pin_images(include_all=True)
             images["micro-blog"] = checks.image_id(os.environ["TIMMY_FULL_PYTHON_IMAGE"])
         images["go"] = checks.image_id(os.environ["TIMMY_FULL_GO_IMAGE"])
-        if os.environ.get("TIMMY_FULL_GO_L01_IMAGE"):
-            images["go_l01"] = checks.image_id(os.environ["TIMMY_FULL_GO_L01_IMAGE"])
         images["clickhouse"] = checks.clickhouse_image()
         if os.environ.get("TIMMY_FULL_POSTGRES_IMAGE"):
             from benchmark.full import postgres
 
             images["postgres"] = postgres.image_id()
         machine = transferia.kind.installation()
-        if transferia_only and (not machine or not {"go_l01", "postgres"} <= images.keys()):
-            raise Blocked("Для Transferia нужны PostgreSQL, зависимости L01 и изолированный стенд kind")
+        if transferia_only and (not machine or "postgres" not in images):
+            raise Blocked("Для Transferia нужны PostgreSQL и изолированный стенд kind")
         _probe_images(images)
         return {
             "tasks": len(plan), "stages": sum(task["stages"] for task in plan),
@@ -292,7 +290,7 @@ def _inputs(task, number, project, output):
     if root.is_relative_to(directory) or directory.is_relative_to(root):
         raise ValueError("Keep the evaluator directory separate from the project")
     runtime = {"image": image(task)}
-    if task["id"] == "P27":
+    if task["id"] in {"P25", "P27"}:
         runtime["clickhouse"] = checks.clickhouse_image()
     source_files = [Path(__file__), Path(checks.__file__)]
     if task["language"] == "go":
@@ -301,20 +299,17 @@ def _inputs(task, number, project, output):
         source_files.append(Path(go_suite.__file__))
     if task["family"] == "transferia":
         source_files.extend([Path(transferia.__file__), Path(transferia.probes.__file__)])
+        contracts = Path(transferia.transferia_contracts.__file__).parent
+        source_files.extend([contracts / "__init__.py", contracts / (task["id"].lower() + ".py")])
         if task["id"] == "P16":
             runtime["kind_vm"] = transferia.kind.installation()
             source_files.append(Path(transferia.kind.__file__))
-        if task["id"] == "P12" or (task["id"] == "L01" and transferia.requires_postgres(task, number)):
+        if transferia.requires_postgres(task, number):
             if os.environ.get("TIMMY_FULL_POSTGRES_IMAGE"):
                 from benchmark.full import catalog_postgres, postgres
 
                 runtime["postgres_image"] = postgres.image_id()
                 source_files.extend([Path(postgres.__file__), Path(catalog_postgres.__file__)])
-                if number in (12, 18):
-                    name = os.environ.get("TIMMY_FULL_GO_L01_IMAGE")
-                    if not name:
-                        raise Blocked("Set TIMMY_FULL_GO_L01_IMAGE to the pinned L01 dependency image")
-                    runtime["postgres_go_image"] = checks.image_id(name)
     else:
         source_files.append(Path(diagnostic.__file__))
         if task["family"] == "fx":

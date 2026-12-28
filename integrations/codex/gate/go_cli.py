@@ -7,6 +7,8 @@ from .contracts import decode, observation, test_outcome
 TEST_FILES = "*_test.go"
 _BINARY = "/binary/out/report"
 CLIENT_COMMAND = ["/binary/out/client"]
+_CLIENT_PACKAGE = "./.timmy-client"
+_CLIENT_OVERLAY = "-overlay=/client/overlay.json"
 
 
 def command(entry):
@@ -38,14 +40,15 @@ def build_project(sandbox, entry):
 
 def prepare_client(sandbox, entry, source):
     """Compile the tester's program separately so a compiler exit cannot satisfy an expectation."""
-    client = sandbox.stage_client("main.go", source)
-    invocation = ["go", "list", "-deps", "-f", "{{.Dir}}", "/client/main.go"]
+    # Go restricts internal imports to clients inside the parent module.
+    client = sandbox.stage_client("main.go", source, package=_CLIENT_PACKAGE)
+    invocation = ["go", "list", _CLIENT_OVERLAY, "-deps", "-f", "{{.Dir}}", _CLIENT_PACKAGE]
     result = sandbox.execute(invocation, client=client)
     if result.returncode:
         return _failure("build", invocation, result)
     if str(Path("/project") / entry).encode() not in result.stdout.splitlines():
         return observation("build", "BLOCKED", {"reason": "client does not import the project package"})
-    invocation = ["go", "build", "-o", CLIENT_COMMAND[0], "/client/main.go"]
+    invocation = ["go", "build", _CLIENT_OVERLAY, "-o", CLIENT_COMMAND[0], _CLIENT_PACKAGE]
     result = sandbox.execute(invocation, build=True, client=client)
     if result.returncode:
         failure = _failure("build", invocation, result)

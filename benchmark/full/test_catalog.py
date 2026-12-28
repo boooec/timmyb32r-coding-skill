@@ -25,17 +25,23 @@ def _literal(path, name):
 
 
 class PlanTest(unittest.TestCase):
-    def test_only_the_two_affected_stages_use_the_extended_go_image(self):
+    def test_p25_and_p27_run_against_an_isolated_clickhouse(self):
+        with patch.object(catalog, "image", return_value="go"), patch.object(checks, "clickhouse_image", return_value="db"):
+            for task in catalog.tasks():
+                if task["id"] in {"P24", "P25", "P27"}:
+                    runtime, _, _ = catalog._inputs(task, 1, Path("project"), Path("reference"))
+                    self.assertEqual(runtime.get("clickhouse"), None if task["id"] == "P24" else "db")
+
+    def test_l01_keeps_the_database_from_the_first_slot_test(self):
         task = next(item for item in catalog.tasks() if item["id"] == "L01")
-        runtime = {"TIMMY_FULL_POSTGRES_IMAGE": "postgres", "TIMMY_FULL_GO_L01_IMAGE": "extended"}
+        runtime = {"TIMMY_FULL_POSTGRES_IMAGE": "postgres"}
         with patch.dict(os.environ, runtime), patch.object(catalog, "image", return_value="base"), \
                 patch.object(checks, "image_id", side_effect=lambda name: name):
             stages = {}
             for number in range(1, task["stages"] + 1):
                 images, _, _ = catalog._inputs(task, number, Path("project"), Path("reference"))
                 stages[number] = images
-            self.assertEqual([n for n, value in stages.items() if "postgres_go_image" in value], [12, 18])
-            self.assertEqual([n for n, value in stages.items() if "postgres_image" in value], [8, 12, 13, 16, 18, 19])
+            self.assertEqual([n for n, value in stages.items() if "postgres_image" in value], list(range(12, 22)))
             self.assertTrue(all(value["image"] == "base" for value in stages.values()))
 
     def test_complete_plan_and_reused_tasks(self):
@@ -219,32 +225,22 @@ class ProjectTest(unittest.TestCase):
 
 
 class EvidenceTest(unittest.TestCase):
-    def test_postgres_build_support_keeps_the_submission_and_selected_tests_intact(self):
-        path = "pkg/providers/datadog/sink.go"
-        source = b"package datadog\n"
-        tagged = b"//go:build cgo\n// +build cgo\n\n" + source
-        hashes = (b"go.ytsaurus.tech/yt/go v0.0.35 h1:source\n"
-                  b"go.ytsaurus.tech/yt/go v0.0.35/go.mod h1:manifest\n")
-        references = {
-            "stage:go.mod": b"module demo\n",
-            "stage:go.sum": b"original\n",
-            f"{transferia.replay.BUILD_FIX}:go.sum": hashes,
-            f"previous:{path}": source,
-        }
-        case = {"steps": [{"head": "previous"}] * 12}
-        step = {"head": "stage"}
-        files = {"go.mod": b"project", path: tagged, "slot_test.go": b"original test"}
-        with patch.object(transferia.replay, "git", side_effect=lambda repo, command, key: references[key]):
-            result = transferia._postgres_files(Path("."), case, step, 16, files)
-            self.assertEqual(result[path], source)
-            self.assertIn(b"go.ytsaurus.tech/yt/go v0.0.35", result["go.mod"])
-            self.assertIn(hashes, result["go.sum"])
-            self.assertEqual(result["slot_test.go"], files["slot_test.go"])
-            self.assertEqual(files["go.mod"], b"project")
-            self.assertEqual(files[path], tagged)
-            files[path] = b"participant change"
-            modified = transferia._postgres_files(Path("."), case, step, 18, files)
-            self.assertEqual(modified[path], files[path])
+    def test_l01_slot_probe_runs_in_the_private_database(self):
+        from benchmark.full import postgres
+
+        task = {"id": "L01"}
+        entry = "pkg/errors"
+        spec = {"entry": entry, "module": "demo"}
+        solution = {f"{entry}/diagnostic_adapter.go": b"adapter"}
+        report = {"cases": {"TestContractMissingSlot": True}, "skipped": [], "passed": True}
+        with patch.object(transferia, "_submission", return_value=solution), \
+                patch.object(postgres, "go_tests", return_value=report) as run:
+            result = transferia.accept(task, 16, spec, {}, "go", reference=True, postgres_image="pinned")
+        self.assertEqual(run.call_args.kwargs["postgres_image"], "pinned")
+        probe = run.call_args.args[1][f"{entry}/independent_contract_test.go"]
+        self.assertIn(b"postgres.NewSourceWrapper(", probe)
+        self.assertIn(b"postgres.replication_slot_not_exist_no_tm_aux", probe)
+        self.assertEqual(result["cases"], {f"{entry}:TestContractMissingSlot": True})
 
     def test_only_the_upstream_unconditional_skip_is_inactive(self):
         source = """func TestDisabled(t *testing.T) {
@@ -278,16 +274,16 @@ func TestPassing(t *testing.T) {
     def test_isolated_kubernetes_input_keeps_the_original_test(self):
         task = next(item for item in catalog.tasks() if item["id"] == "P16")
         entry = "pkg/container"
-        path = f"{entry}/kubernetes_test.go"
+        path = f"{entry}/independent_contract_test.go"
         source = b"package container\nfunc TestIntegration_RunPod(t *testing.T) {}"
         project = {"go.mod": b"module demo", f"{entry}/pod.go": b"package container",
                    f"{entry}/public_test.go": b"public test"}
         submission = {**project, f"{entry}/pod.go": b"new implementation",
-                      f"{entry}/diagnostic_test.go": b"participant tests"}
+                      f"{entry}/diagnostic_test.go": b"participant tests",
+                      f"{entry}/diagnostic_adapter.go": b"adapter"}
         with patch.object(transferia, "starter", return_value=project), \
-                patch.object(transferia, "public", return_value={"entry": entry}), \
-                patch.object(transferia, "repository", return_value=Path(".")), \
-                patch.object(transferia.replay, "git", return_value=source):
+                patch.object(transferia, "public", return_value={"entry": entry, "module": "demo"}), \
+                patch.object(transferia.transferia_contracts, "contract", return_value=("calls", "adapter", source.decode())):
             exported = transferia.integration_inputs(task, submission)
             self.assertEqual(exported["case"], "pkg/container:TestIntegration_RunPod")
             self.assertEqual(exported["files"][path], source)
@@ -322,16 +318,44 @@ func TestPassing(t *testing.T) {
                     ])
 
     def test_nginx_probe_uses_the_package_api_even_if_the_source_file_moves(self):
-        package = transferia.replay.boundary.NGINX
-        for files in ({f"{package}/another.go": b"func NewNginxReader() {}"}, {}):
-            with self.subTest(files=files), patch.object(checks, "go_tests") as run:
-                run.return_value = dict(cases={"TestIndependentNginxPhysicalLines": bool(files)}, skipped=[])
-                cases = {}
-                transferia._boundary("E01-4", {}, files, "go", cases, {"skipped": []})
-                probe = run.call_args.args[1][f"{package}/independent_boundary_test.go"]
-                self.assertIn(b"pkg/providers/s3/model", probe)
-                self.assertIn(b"NewNginxReader(", probe)
-                self.assertEqual(cases[f"{package}:TestIndependentNginxPhysicalLines"], bool(files))
+        task = next(item for item in catalog.tasks() if item["id"] == "E01")
+        _, step = transferia._step(task, 4)
+        package = step["package"]
+        spec = {"entry": package, "module": "demo"}
+        for path in ("nginx_format.go", "reorganized.go"):
+            files = {f"{package}/{path}": b"package reader"}
+            suite, required = transferia._contract_tests(task, 4, spec, files)
+            probe = suite[f"{package}/independent_contract_test.go"]
+            self.assertIn(b'source "github.com/transferia/transferia/pkg/providers/s3"', probe)
+            self.assertIn(b"reader.New(", probe)
+            self.assertIn("TestContractLineBoundaries", required)
+            self.assertNotIn(b"compileFormat(", probe)
+
+    def test_go_build_failure_is_distinct_from_a_behavioral_failure(self):
+        events = [
+            dict(Action="build-output", ImportPath="module", Output="missing declaration"),
+            dict(Action="build-fail", ImportPath="module"),
+            dict(Action="start", Package="module"),
+            dict(Action="fail", Package="module", FailedBuild="module"),
+        ]
+        process = subprocess.CompletedProcess([], 1, b"\n".join(json.dumps(row).encode() for row in events), b"")
+        report = checks._go_result(process, {"TestAPI"})
+        cases, details = {}, {"skipped": []}
+        transferia._record_tests("pkg", report, set(), cases, details)
+        self.assertEqual(details["build_failures"], ["pkg"])
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["observed"])
+
+    def test_setup_failure_is_not_a_behavioral_verdict(self):
+        events = [
+            dict(Action="start", Package="module"),
+            dict(Action="output", Package="module", Output="FAIL\tmodule [setup failed]\n"),
+            dict(Action="fail", Package="module"),
+        ]
+        process = subprocess.CompletedProcess([], 1, b"\n".join(json.dumps(row).encode() for row in events), b"")
+        report = checks._go_result(process, {"TestAPI"})
+        self.assertTrue(report["build_failed"])
+        self.assertFalse(report["passed"])
 
     def test_go_package_failure_after_passing_tests_prevents_credit(self):
         events = [
@@ -352,6 +376,7 @@ func TestPassing(t *testing.T) {
         self.assertEqual(grade["cases"], {"pkg:TestAPI": True})
         self.assertFalse(grade["passed"])
         self.assertEqual(grade["details"]["failed_packages"], ["pkg"])
+        self.assertNotIn("build_failures", grade["details"])
 
     def test_excessive_output_is_a_candidate_failure_not_a_stand_retry(self):
         with patch.object(checks.subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 15)), \
@@ -368,17 +393,19 @@ func TestPassing(t *testing.T) {
                 patch.object(checks, "image_id", return_value="pinned"):
             images, _, _ = catalog._inputs(task, 1, Path("project"), Path("reference"))
         package = "pkg/providers/postgres"
-        test = "TestBudgetAcrossBulkFallback"
+        test = "TestContractStatementBudget"
         report = {"cases": {test: True}, "skipped": [], "passed": True}
-        cases = {}
-        with patch.object(postgres, "go_tests", return_value=report) as run:
-            transferia._boundary("P12", {"package": package}, {}, "go", cases, {"skipped": []},
-                                 postgres_image=images["postgres_image"])
+        spec = {"entry": package, "module": "demo"}
+        solution = {f"{package}/diagnostic_adapter.go": b"adapter"}
+        with patch.object(transferia, "_submission", return_value=solution), \
+                patch.object(postgres, "go_tests", return_value=report) as run:
+            result = transferia.accept(task, 1, spec, {}, "go", reference=True,
+                                       postgres_image=images["postgres_image"])
         self.assertEqual(run.call_args.kwargs["postgres_image"], "pinned")
-        probe = run.call_args.args[1][f"{package}/independent_boundary_test.go"]
+        probe = run.call_args.args[1][f"{package}/independent_contract_test.go"]
         self.assertIn(b"package postgres_test", probe)
         self.assertIn(b"sink.Push(", probe)
-        self.assertEqual(cases, {f"{package}:{test}": True})
+        self.assertEqual(result["cases"], {f"{package}:{test}": True})
 
     def test_go_incomplete_and_skipped_runs_are_not_passes(self):
         def event(action, name=None):

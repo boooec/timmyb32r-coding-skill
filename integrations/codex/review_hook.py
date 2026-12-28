@@ -14,7 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gate import contracts, snapshot
 from gate.hook import CLIENT_ERROR, Hook, TESTER, tool_failed
-from gate.launch_history import fix_result, rejected_spawns, spawn_refused, started_agents, task_name_used, worker_exits
+from gate.launch_history import (command_exits, completed_parent_turns, completed_workers, fix_result, indexed_resumes,
+                                 interrupted_reviews, rejected_spawns, spawn_refused, started_agents, task_name_used)
 from gate.messages import (CHECK_INSTRUCTIONS, ROLE_INSTRUCTIONS, START, TASK_PREFIX, followup,
                            assignment_marker, context, deny, matches_phase, retry_marker, review_budget)
 from gate.persistence import review_status, update_session
@@ -173,8 +174,6 @@ class Hooks:
         thread = event["session_id"]
         unanswered = session.unanswered_spawns() if event["hook_event_name"] != "PostToolUse" else {}
         pending = session.unresolved_launches()
-        if not (unanswered or pending):
-            return
         if unanswered:
             for key in rejected_spawns(thread, unanswered):
                 session.deliveries[_dispatch_key(*key)] = "refused"
@@ -182,7 +181,62 @@ class Hooks:
         if pending:
             for key, agent in started_agents(thread, pending).items():
                 session.resolve_launch(pending[key], agent)
-        session.settle()
+        if unanswered or pending:
+            session.settle()
+        launching = event["hook_event_name"] == "PreToolUse" and tool_name(event["tool_name"]) in ("spawn_agent", "Agent")
+        if not session.gate and (launching or event["hook_event_name"] == "Stop"):
+            self.resolve_completions(thread)
+
+    def resolve_interruptions(self, thread):
+        previous = {}
+        for entry in self.session.assignments:
+            if entry.scope != "previous_request" or entry.client or entry.root:
+                continue
+            actor = entry.candidates.get(entry.expected)
+            if (entry.call and entry.expected and entry.matches(entry.expected) and len(entry.candidates) == 1
+                    and entry.can_cancel and not entry.cancelled and not entry.awaiting_close
+                    and actor and not actor.other_ticket and actor.current and len(actor.turns) == 1
+                    and (not entry.origin or entry.origin == actor.current)
+                    and actor.turns[actor.current].state == "running"):
+                previous[entry.parent, entry.expected, actor.current] = entry
+        if previous:
+            for parent, agent, turn in interrupted_reviews(thread, previous):
+                entry = previous[parent, agent, turn]
+                if entry.ticket:
+                    # Interruption confirms cancellation, never the retry marker or a vote.
+                    entry.closures[agent] = [turn]
+                else:
+                    self.session.apply(Observation("finish", entry.role, agent, turn, "OPEN"))
+            self.session.settle()
+
+    def resolve_completions(self, thread):
+        self.resolve_interruptions(thread)
+        session = self.session
+        owners = {op.owner for op in session.operations.values()
+                  if op.phase == "PENDING" and not op.run and not op.reported}
+        pending = {}
+        finished = set()
+        for agent, turn, role, state in session.workers.ordinary_turns():
+            if state == "finished":
+                finished.add(agent)
+            owner = _operation_owner(contracts.digest([role, agent]), turn, "Bash")
+            if state != "finished" or owner in owners:
+                pending[agent, turn] = role, owner
+        if finished:
+            for agent, turn in indexed_resumes(finished):
+                session.workers.indexed_resume(agent, turn)
+                session.revoke()
+        if pending:
+            for agent, turn in completed_workers(thread, pending):
+                role, owner = pending[digest(agent), digest(turn)]
+                session.worker_event(role, digest(agent), digest(turn), False)
+                self.resolve_exits(agent, turn, owner)
+        if owners:
+            actor = contracts.digest([None, ""])
+            for turn in completed_parent_turns(thread):
+                owner = _operation_owner(actor, digest(turn), "Bash")
+                if digest(turn) != session.turn and owner in owners:
+                    self.resolve_exits(thread, turn, owner)
 
     def submit(self, event):
         if event.get("agent_id") or event.get("agent_type"):
@@ -309,7 +363,8 @@ class Hooks:
         if role not in ROLES and not client and (not gate or launch and not launch.run):
             session.worker_event(role, agent, turn, start)
             if not gate and not start and turn:
-                self.resolve_worker_exits(event, _operation_owner(contracts.digest([role, agent]), turn, "Bash"))
+                owner = _operation_owner(contracts.digest([role, agent]), turn, "Bash")
+                self.resolve_exits(event["agent_id"], event["turn_id"], owner)
             return {}
         if start:
             if role in ROLES:
@@ -351,11 +406,11 @@ class Hooks:
         observation["delivery"] = contracts.digest(event)
         return self.pending(agent, observation)
 
-    def resolve_worker_exits(self, event, owner):
+    def resolve_exits(self, agent, turn, owner):
         pending = {call: op for call, op in self.session.operations.items()
                    if op.owner == owner and op.phase == "PENDING" and not op.run and not op.reported}
         if pending:
-            for call in worker_exits(event["agent_id"], event["turn_id"], pending):
+            for call in command_exits(agent, turn, pending):
                 pending[call].reported = True
 
     def _repeat_effect(self, event, effect):

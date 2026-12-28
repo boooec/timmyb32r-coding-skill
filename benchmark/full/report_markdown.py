@@ -123,6 +123,9 @@ def _comparison(output, comparisons, profiles, chains):
             elif grade and grade["passed"] and not grade["own"]:
                 recommendations.append(f"Сверьте ожидания авторских тестов на {_text(task)} с внешней приёмкой. "
                                        "Внешние проверки прошли, собственные завершились ошибкой.")
+            elif grade and grade["details"].get("build_failures"):
+                recommendations.append(f"Проверьте сборку внешнего клиента на {_text(task)} "
+                                       f"для этапа {row['number']}.")
             elif grade and not grade["passed"]:
                 failed = [name for name, passed in grade["cases"].items() if not passed]
                 if failed:
@@ -137,7 +140,7 @@ def _failure(row):
     grade = row.get("grade")
     failures = [name for name, passed in grade["cases"].items() if not passed] if grade else []
     detail = f"{_STATUS[row['status']]} · {_text(row['reason'])}"
-    if failures:
+    if failures and not grade["details"].get("build_failures"):
         detail += " · " + ", ".join(map(_text, failures))
     if grade and (packages := grade.get("details", {}).get("failed_packages")):
         detail += " · ошибка пакета " + ", ".join(map(_text, packages))
@@ -195,6 +198,8 @@ def _details(output, tasks, chains, profiles):
                 grade, design = row.get("grade"), row.get("design")
                 cases = grade["cases"] if grade else {}
                 external = f"{sum(cases.values())}/{len(cases)}" if cases else "—"
+                if grade and grade["details"].get("build_failures"):
+                    external = "Ошибка сборки"
                 own = ("Да" if grade["own"] else "Ошибка") if grade else "—"
                 score = design["score"] if design else "—"
                 status = _STATUS[row["status"]] if row["status"] in ("passed", "pending") else _failure(row)

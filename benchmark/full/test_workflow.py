@@ -95,6 +95,49 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.judge.call_count, 3)
         self.assertNotIn("timmy", self.judge.call_args_list[0].args[1])
 
+    def test_confirmed_pause_preserves_question_and_never_resubmits_or_grades(self):
+        question = "Which policy should apply to a duplicate?"
+        calls = []
+        conversation = author.conversation
+
+        @contextmanager
+        def pause(local, frozen, home, project, arm, participant, profile):
+            if arm != "timmy":
+                with conversation(local, frozen, home, project, arm, participant, profile) as session:
+                    yield session
+                return
+
+            trace = evidence.Trace()
+
+            def submit(prompt, *, before_send):
+                before_send()
+                calls.append(prompt)
+                # A prior tool error must not turn a confirmed pause into a retryable refusal.
+                trace.errors.append("HTTP 429 rate limit exceeded")
+                trace({"method": "turn/completed", "params": {
+                    "threadId": "child", "turn": {"id": "request", "status": "interrupted"}}})
+                return {"status": "PAUSED", "question": question, "messages": [question], "run": "run"}
+
+            yield author.Author(arm, home / ".cache/timmy-review", submit, trace)
+
+        with patch.object(author, "conversation", pause), patch.object(run, "_reference", return_value=2), \
+                patch.object(run.diagnostics, "run", return_value={}):
+            for _ in range(2):
+                summary = run._compare(self.output, self.plan, None, {})
+                self.assertFalse(summary["complete"])
+                self.assertFalse(summary["ranking"])
+                self.assertEqual(summary["arms"]["timmy"]["by_status"], {"pending": 2})
+                self.assertEqual(summary["arms"]["vanilla"]["by_status"], {"passed": 2})
+                self.assertIn(question, artifacts.read_json(self.output / "interruptions.json")["calendar/timmy"])
+
+        folder = self.output / "runs/calendar/timmy/1"
+        result = artifacts.read_json(folder / "author.json")["result"]["receipt"]["result"]
+        self.assertEqual((result["status"], result["question"]), ("PAUSED", question))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.grades, [(1, "vanilla-1"), (2, "vanilla-2")])
+        self.assertEqual(self.judge.call_count, 2)
+        self.assertFalse((folder / "result.json").exists())
+
     def test_interrupted_shared_grade_replays_only_the_accepted_submission(self):
         grade = self.grade.side_effect
         self.grade.side_effect = catalog.Blocked("Docker stopped")

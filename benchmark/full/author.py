@@ -98,14 +98,17 @@ class Author:
         if self.arm == "timmy":
             if result["status"] == "PASS":
                 self._verify(result, tester)
-            elif result["status"] != "BLOCKED":
+            elif result["status"] not in {"PAUSED", "BLOCKED"}:
                 result.update(status="BLOCKED", reason="Гейт не подтвердил готовность задачи")
         elif self.arm == "ecc" and result["status"] == "SUBMITTED" and "reviewer" not in receipt["usage"]:
             result.update(status="BLOCKED", reason="ECC не завершил собственное ревью")
-        if self.trace.interrupted or any(record.get("quota_exhausted") for record in tester):
+        if any(record.get("quota_exhausted") for record in tester):
             receipt["quota"] = "interrupted"
-        elif quota.rate_limited(self.trace.errors):
-            receipt["quota"] = "interrupted" if self.trace.usage or self.trace.checks else "rejected"
+        elif result["status"] != "PAUSED":
+            if self.trace.interrupted:
+                receipt["quota"] = "interrupted"
+            elif quota.rate_limited(self.trace.errors):
+                receipt["quota"] = "interrupted" if self.trace.usage or self.trace.checks else "rejected"
         return receipt
 
     def _verify(self, result, tester):

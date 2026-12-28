@@ -23,7 +23,6 @@ def main():
     os.environ.setdefault("TIMMY_SCB_CLARIFICATIONS", "v4")
     os.environ.setdefault("TIMMY_SCB_IMAGE", "timmy-full-scb:20261227")
     os.environ.setdefault("TIMMY_FULL_GO_IMAGE", "timmy-full-go:1.27.1")
-    os.environ.setdefault("TIMMY_FULL_GO_L01_IMAGE", "timmy-full-go-l01:1.27.1")
     os.environ.setdefault("TIMMY_FULL_PYTHON_IMAGE", "python:3.15.2")
     os.environ.setdefault("TIMMY_FULL_POSTGRES_IMAGE", "timmy-full-postgres:16-wal2json")
     if (sources / "kind").is_dir():

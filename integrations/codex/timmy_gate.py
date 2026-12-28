@@ -82,6 +82,11 @@ def project_requirements(request, profile):
     return requirements
 
 
+def _check_packet_interface(state, data):
+    if "interface" in data and data["interface"] != state.get("tester_interface"):
+        raise ValueError("The tester already accepted the interface")
+
+
 def begin(store, state, root, data):
     profile = profile_for(store.database.parent, root)
     requirements = project_requirements(data["requirements"], profile)
@@ -96,6 +101,8 @@ def begin(store, state, root, data):
             raise ValueError("tester ticket failed, use replace_ticket and reason from status")
         if canonical(state["requirements"]) != canonical(requirements) or previous != state["continue_from"]:
             raise ValueError("requirements already registered")
+        if state.get("packet_hash"):
+            _check_packet_interface(state, data)
         return {"ticket": state["ticket"], "reuse_packet": bool(state.get("packet_hash"))}
     ticket = secrets.token_hex(16)
     if previous:
@@ -125,11 +132,16 @@ def begin(store, state, root, data):
     original = parent["baseline"] if previous else state["baseline"]
     if previous and fields["start_tree"] != original and (not prior or canonical(prior["requirements"]) != canonical(requirements)):
         raise ValueError("BLOCKED: new tests after editing require an isolated tester with access only to B")
+    if previous and parent.get("tester_packet"):
+        # MCP accepts the packet at begin. A pause can precede its first freeze.
+        prior = {"packet": parent["tester_packet"], "requirements": parent["requirements"]}
     if prior and canonical(prior["requirements"]) == canonical(requirements):
+        _check_packet_interface(parent, data)
         packet = prior["packet"]
         fields.update(ticket=packet["assignment"], packet_hash=digest(packet))
         if parent.get("tester_packet"):
             fields["tester_packet"] = packet
+            fields["tester_interface"] = parent.get("tester_interface")
     if previous:
         store.continue_from(previous, state["session"], root, fields["start_tree"], run=run, fields=fields)
     else:
@@ -225,8 +237,9 @@ def check_baseline(state, profile, frozen, store=None):
             if unchanged and not reason:
                 reason = "independent cases did not distinguish the baseline: " + ", ".join(unchanged)
         if reason:
+            replacement = {"replace_ticket": state["ticket"], "reason": reason, "continue_from": state["continue_from"]}
             replace_assignment(store, {**state, "revision": revision}, Path(state["root"]),
-                               {"replace_ticket": state["ticket"], "reason": reason}, requirements, profile)
+                               replacement, requirements, profile)
             raise ValueError(reason + ". Repeat begin for a fresh packet.")
     observed = {r["id"]: r for r in before}
     if observed["build"]["status"] != "PASS":
@@ -586,6 +599,8 @@ def execute(directory, root, action, run_id, data):
             contract["max_client_bytes"] = project.MAX_CLIENT_BYTES
         if profile.get("transport") == "mcp":
             step = {"next": "freeze" if state.get("packet_hash") else "begin"}
+            if state.get("clarification"):
+                step.update(state["clarification"])
         else:
             step = cli_registration_step(state)
         return {"status": "BLOCKED", "contract": contract, **step}

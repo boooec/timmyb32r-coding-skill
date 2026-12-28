@@ -261,9 +261,13 @@ class RunTest(unittest.TestCase):
         self.budget = quota.Budget(None, current_window=True)
         local = Mock(binary="codex")
         self.judge.side_effect = self.original_judge
-        with patch.object(judge.model.subprocess, "run", return_value=result) as invoke:
-            with self.assertRaises(RuntimeError):
+        (self.root / "auth.json").write_text("{}", encoding="utf-8")
+        with patch.dict("os.environ", CODEX_HOME=str(self.root)), \
+                patch.object(judge.model.subprocess, "run", return_value=result) as invoke:
+            with self.assertRaisesRegex(RuntimeError, "without a confirmed result"):
                 workflow._judge(self.output, local, self.budget, "test", {}, {})
+            self.assertTrue((self.output / "judge.intent").is_file())
+            self.assertFalse((self.output / "judge.json").exists())
             with self.assertRaises(records.Interrupted):
                 workflow._judge(self.output, local, quota.Budget(None, current_window=True), "test", {}, {})
             invoke.assert_called_once()

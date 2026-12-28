@@ -266,5 +266,9 @@ def test_paths(tree, pattern):
 
 
 def test_files(tree, pattern):
-    return {path.relative_to(tree).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in test_paths(tree, pattern)}
+    return {path.relative_to(tree).as_posix(): _test_file_digest(path) for path in test_paths(tree, pattern)}
+
+
+def _test_file_digest(path):
+    executable = bool(path.stat().st_mode & stat.S_IXUSR)
+    return digest([executable, hashlib.sha256(path.read_bytes()).hexdigest()])

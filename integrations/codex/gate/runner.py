@@ -100,7 +100,7 @@ def _sensitivity(adapter, sandbox, baseline, regressions, candidate, *, entry=No
             target = combined / path.relative_to(sandbox.project)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
-            target.chmod(0o444)
+            shutil.copymode(path, target)
         original = _Sandbox(sandbox.image, combined, sandbox.cleanup,
                             large_go=(large or sandbox.large_go) and entry is not None and adapter is go_cli)
         result = _tests(adapter, original, regressions, entry=entry, replay=True)
@@ -159,7 +159,7 @@ def _copy_project(tree, project):
             files += 1
             size_bytes += info.st_size
             shutil.copyfile(path, target)
-            target.chmod(0o555 if mode & 0o111 else 0o444)
+            target.chmod(0o555 if mode & stat.S_IXUSR else 0o444)
         else:
             raise Blocked("unsupported project input")
     return snapshot.exceeds_default_size(files, size_bytes)
@@ -189,6 +189,9 @@ def _tests(adapter, sandbox, required, *, entry=None, replay=False):
             return observation("tests", "BLOCKED", error.evidence)
         _, partial = adapter.test_report(error.stdout, required)
         observed = partial.get("observed_tests", partial.get("discovered", []))
+        for field in ("passed", "discovered", "count", "failed", "failure_count", "unrelated_failures",
+                      "required", "missing_declarations"):
+            partial.pop(field, None)
         report = observation("tests", "BLOCKED", {
             **partial, **error.evidence, "observed_tests": observed,
             "incomplete_test_run": bool(observed),

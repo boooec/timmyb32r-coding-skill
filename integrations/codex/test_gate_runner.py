@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from gate import go_cli, runner
@@ -25,6 +26,16 @@ CASES = [
     {"case": "invalid", "args": ["export", "--id", "9", "--format", "csv"],
      "expect": {"exit": 2, "stdout": {"op": "empty"}}},
 ]
+
+
+def _go_jsonl(events):
+    rows = []
+    for action, package, *test in events:
+        event = {"Action": action, "Package": package}
+        if test:
+            event["Test"], = test
+        rows.append(json.dumps(event).encode())
+    return b"\n".join(rows)
 
 
 class RunnerTests(unittest.TestCase):
@@ -48,6 +59,43 @@ class RunnerTests(unittest.TestCase):
                 for result in reports:
                     self.assertEqual(result["status"], "BLOCKED")
                     self.assertEqual(result["evidence"].get("output_limit_exceeded", False), reason == "output limit")
+
+    def test_interrupted_test_reports_keep_observations_without_credit(self):
+        from gate import python_cli
+
+        go_pass = (("start", "report"), ("run", "report", "TestOK"), ("pass", "report", "TestOK"))
+        go_fail = (*go_pass, ("run", "report", "TestFail"), ("fail", "report", "TestFail"), ("fail", "report"))
+        py_name = "test_report.Example.test_ok"
+        py_rows = (
+            {"start": py_name},
+            {"passed": [py_name], "failed": [], "started": [py_name], "errors": 0, "skips": 0, "count": 1},
+        )
+        for adapter, raw, observed, failures in (
+            (go_cli, _go_jsonl((*go_pass, ("pass", "report"))), ["report:TestOK"], []),
+            (go_cli, _go_jsonl(go_fail), ["report:TestFail", "report:TestOK"], ["report:TestFail"]),
+            (python_cli, "\n".join(map(json.dumps, py_rows)).encode(), [py_name], []),
+        ):
+            with self.subTest(adapter=adapter.__name__, failures=failures):
+                required = failures or observed
+                self.assertEqual(adapter.test_report(raw, required)[0], "FAIL" if failures else "PASS")
+                blocked = runner.Blocked("process interrupted", stdout=raw, output_limit_exceeded=True)
+                packages = SimpleNamespace(returncode=0, stdout=b"report\t/project\n")
+                with patch.object(runner._Sandbox, "execute", side_effect=[blocked, packages]):
+                    result = runner._tests(adapter, object.__new__(runner._Sandbox), required)
+                self.assertEqual(result["status"], "BLOCKED")
+                evidence = result["evidence"]
+                self.assertEqual(evidence["observed_tests"], observed)
+                self.assertEqual(evidence["failures"], failures)
+                self.assertEqual(evidence["errors"], [])
+                self.assertEqual(evidence["skipped"], [])
+                self.assertEqual(evidence["reason"], "process interrupted")
+                self.assertTrue(evidence["output_limit_exceeded"])
+                self.assertTrue(evidence["incomplete_test_run"])
+                if adapter is go_cli:
+                    self.assertEqual(evidence["observed_dirs"], ["."])
+                credit = {"passed", "discovered", "count", "failed", "failure_count", "unrelated_failures",
+                          "required", "missing_declarations"}
+                self.assertFalse(credit & evidence.keys())
 
     def test_parallel_failure_is_preserved_when_the_other_process_cannot_start(self):
         from gate.contracts import observation
@@ -95,42 +143,208 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result[-1]["status"], "BLOCKED")
 
     def test_incomplete_go_reports_cannot_pass(self):
-        def event(action, name=None):
-            data = {"Action": action, "Package": "report"}
-            if name:
-                data["Test"] = name
-            return json.dumps(data).encode()
-
-        start = event("start")
-        run = event("run", "TestExport")
-        passed = event("pass", "TestExport")
-        end = event("pass")
-        for events in (
-            [start, end],
-            [start, run, end],
-            [start, run, event("skip", "TestExport"), end],
-            [start, run, passed],
-            [start, passed, end],
-            [start, run, passed, end, b"PASS"],
+        start = ("start", "report")
+        run = ("run", "report", "TestExport")
+        passed = ("pass", "report", "TestExport")
+        end = ("pass", "report")
+        complete = _go_jsonl((start, run, passed, end))
+        required = ["report:TestExport"]
+        for raw in (
+            _go_jsonl((start, end)),
+            _go_jsonl((start, run, end)),
+            _go_jsonl((start, run, ("skip", "report", "TestExport"), end)),
+            _go_jsonl((start, run, passed)),
+            _go_jsonl((start, passed, end)),
+            complete + b"\nPASS",
         ):
-            with self.subTest(events=events):
-                self.assertNotEqual(
-                    go_cli.test_report(b"\n".join(events), ["report:TestExport"])[0], "PASS"
-                )
-        self.assertEqual(
-            go_cli.test_report(b"\n".join([start, run, passed, end]), ["report:TestExport"])[0],
-            "PASS",
-        )
+            with self.subTest(raw=raw):
+                self.assertNotEqual(go_cli.test_report(raw, required)[0], "PASS")
+        self.assertEqual(go_cli.test_report(complete, required)[0], "PASS")
 
         for name in ("TestExport", "other:TestExport"):
             with self.subTest(name=name):
-                self.assertEqual(go_cli.test_report(b"\n".join([start, run, passed, end]), [name])[0],
-                                 "BLOCKED")
+                self.assertEqual(go_cli.test_report(complete, [name])[0], "BLOCKED")
+
+    def test_invalid_go_package_cycles_cannot_pass(self):
+        start = ("start", "report")
+        run = ("run", "report", "TestExport")
+        passed = ("pass", "report", "TestExport")
+        end = ("pass", "report")
+        complete = (start, run, passed, end)
+        empty = (("start", "empty"), ("skip", "empty"))
+        for case, events in (
+            ("skip after passed test", (start, run, passed, ("skip", "report"))),
+            ("skip without closing test", (start, run, ("skip", "report"))),
+            ("restart with different test", (*complete, start, ("run", "report", "TestOther"),
+                                             ("pass", "report", "TestOther"), end)),
+            ("restart with no tests", (*complete, start, end)),
+            ("restart of empty package", (*complete, *empty, *empty)),
+            ("restart with running test", (start, run, end, start, passed, end)),
+            ("pass without closing test", (*complete, ("start", "other"), ("run", "other", "TestExtra"),
+                                           ("pass", "other"))),
+            ("fail without failed test", (start, run, passed, ("fail", "report"))),
+            ("pass with failed test", (start, run, ("fail", "report", "TestExport"), end)),
+            ("duplicate start", (start, *complete)),
+            ("duplicate terminal", (*complete, end)),
+            ("only empty package", empty),
+        ):
+            with self.subTest(case=case):
+                self.assert_incomplete_go_report(events)
+
+    def test_invalid_go_report_names_cannot_pass(self):
+        complete = (("start", "report"), ("run", "report", "TestExport"),
+                    ("pass", "report", "TestExport"), ("pass", "report"))
+        for name in ("", 0, False, None, [], {}, 1):
+            with self.subTest(package=name):
+                self.assert_incomplete_go_report((*complete, ("start", name), ("skip", name)))
+            with self.subTest(test=name):
+                self.assert_incomplete_go_report((*complete, ("start", "other", name), ("skip", "other")))
+
+    def assert_incomplete_go_report(self, events):
+        raw = _go_jsonl(events)
+        status, evidence = go_cli.test_report(raw, [])
+        output = SimpleNamespace(returncode=0, stdout=raw, stderr=b"")
+        result = go_cli.tests(SimpleNamespace(execute=lambda command: output), [])
+        for source, actual, proof in (("parser", status, evidence), ("command", result["status"], result["evidence"])):
+            with self.subTest(source=source):
+                self.assertEqual(actual, "BLOCKED")
+                self.assertTrue(proof["incomplete_test_run"])
+
+    def test_invalid_go_report_keeps_observations_without_proving_regression(self):
+        broken = (("start", "broken"), ("run", "broken", "TestOther"), ("pass", "broken"),
+                  ("start", "broken"), ("pass", "broken", "TestOther"), ("pass", "broken"))
+        failed = (("start", "report"), ("run", "report", "TestExport"),
+                  ("fail", "report", "TestExport"), ("fail", "report"))
+        skipped = (("start", "skipped"), ("run", "skipped", "TestSkip"),
+                   ("skip", "skipped", "TestSkip"), ("pass", "skipped"))
+        required = ["report:TestExport"]
+        for tail in ((), skipped):
+            with self.subTest(with_skip=bool(tail)):
+                raw = _go_jsonl((*broken, *failed, *tail))
+                status, evidence = go_cli.test_report(raw, required)
+                self.assertEqual(status, "BLOCKED")
+                output = SimpleNamespace(returncode=1, stdout=raw, stderr=b"")
+                sandbox = SimpleNamespace(execute=lambda command: output, project=FIXTURE)
+                replay = go_cli.tests(sandbox, required, entry=".", replay=True)
+                self.assertEqual(replay["status"], "FAIL")
+                skipped_names = ["skipped:TestSkip"] if tail else []
+                for proof in (evidence, replay["evidence"]):
+                    self.assertTrue(proof["incomplete_test_run"])
+                    self.assertEqual(proof["observed_tests"], ["broken:TestOther", "report:TestExport", *skipped_names])
+                    self.assertEqual(proof["failures"], ["report:TestExport"])
+                    self.assertEqual(proof["skipped"], skipped_names)
+                    self.assertNotIn("failed", proof)
+                    self.assertNotIn("unrelated_failures", proof)
+
+    def test_go_missing_declaration_requires_complete_build_failure(self):
+        target = "example.org/report"
+        required = [f"{target}:TestTotal"]
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            (tree / "sum_test.go").write_text(
+                'package report\nimport "testing"\nfunc TestTotal(t *testing.T) {\n\tTotal()\n}\n', encoding="utf-8",
+            )
+            for package in (target, f"{target}_test", f"{target}/other"):
+                build = f"{package} [{target}.test]"
+                diagnostics = (
+                    {"Action": "build-output", "ImportPath": build, "Output": f"# {build}\n"},
+                    {"Action": "build-output", "ImportPath": build, "Output": "./sum_test.go:4:2: undefined: Total\n"},
+                )
+                build_fail = {"Action": "build-fail", "ImportPath": build}
+                start = {"Action": "start", "Package": target}
+                output = {"Action": "output", "Package": target, "Output": "FAIL [build failed]\n"}
+                fail = {"Action": "fail", "Package": target, "FailedBuild": build}
+                complete = (*diagnostics, build_fail, start, output, fail)
+                allowed = package != f"{target}/other"
+                cases = [("complete", complete, allowed), ("no package output", (*complete[:-2], fail), allowed)]
+                for index in (2, 3, 5):
+                    event = complete[index]
+                    cases.append((f"omit {event['Action']}", (*complete[:index], *complete[index + 1:]), False))
+                    cases.append((f"repeat {event['Action']}", (*complete[:index], event, *complete[index:]), False))
+                cases.extend((
+                    ("foreign diagnostic", ({**diagnostics[0], "ImportPath": "other"}, *complete[1:]), False),
+                    ("foreign FailedBuild", (*complete[:-1], {**fail, "FailedBuild": "other"}), False),
+                    ("non-string FailedBuild", (*complete[:-1], {**fail, "FailedBuild": []}), False),
+                    ("Test on terminal", (*complete[:-1], {**fail, "Test": None}), False),
+                    ("extra package", (*complete[:-1], {**output, "Package": "other"}, fail), False),
+                ))
+                for case, events, expected in cases:
+                    with self.subTest(package=package, case=case):
+                        process = SimpleNamespace(returncode=1, stderr=b"",
+                                                  stdout=b"\n".join(json.dumps(event).encode() for event in events))
+                        sandbox = SimpleNamespace(project=tree, execute=lambda command: process)
+                        result = go_cli.tests(sandbox, required, entry=".", replay=True)
+                        self.assertEqual(result["status"], "FAIL")
+                        evidence = result["evidence"]
+                        self.assertEqual(runner._matches_regressions(go_cli, evidence, set(required)), expected)
+                        if expected:
+                            self.assertEqual(evidence["missing_declarations"], {required[0]: ["Total"]})
+                        else:
+                            self.assertNotIn("failed", evidence)
+
+    def test_go_complete_report_requires_consistent_exit(self):
+        total = "report:TestTotal"
+        for outcome, skip, required, status in (
+            ("pass", False, [total], "PASS"),
+            ("fail", False, [total], "FAIL"),
+            ("pass", True, [total], "BLOCKED"),
+            ("fail", True, [total], "FAIL"),
+            ("pass", False, ["report:TestMissing"], "BLOCKED"),
+        ):
+            events = [("start", "report"), ("run", "report", "TestTotal"), (outcome, "report", "TestTotal")]
+            if skip:
+                events.extend((("run", "report", "TestDisabled"), ("skip", "report", "TestDisabled")))
+            raw = _go_jsonl((*events, (outcome, "report")))
+            failures = [total] if outcome == "fail" else []
+            skipped = ["report:TestDisabled"] if skip else []
+            observed = sorted([total, *skipped])
+            for returncode in (0, 1, 2):
+                with self.subTest(outcome=outcome, skip=skip, required=required, returncode=returncode):
+                    process = SimpleNamespace(returncode=returncode, stdout=raw, stderr=b"")
+                    result = go_cli.tests(SimpleNamespace(execute=lambda command: process), required)
+                    evidence = result["evidence"]
+                    consistent = returncode == int(bool(failures))
+                    self.assertEqual(result["status"], status if consistent else "BLOCKED")
+                    self.assertEqual(evidence["failures"], failures)
+                    self.assertEqual(evidence["skipped"], skipped)
+                    proves_regression = runner._matches_regressions(go_cli, evidence, set(required))
+                    self.assertEqual(proves_regression, consistent and outcome == "fail" and not skip)
+                    if consistent:
+                        self.assertEqual(evidence["passed"], [total] if outcome == "pass" else [])
+                        self.assertEqual(evidence["discovered"], observed)
+                    else:
+                        self.assertEqual(evidence["exit"], returncode)
+                        self.assertEqual(evidence["observed_tests"], observed)
+                        self.assertTrue(evidence["incomplete_test_run"])
+                        credit = {"passed", "discovered", "count", "failed", "unrelated_failures", "failure_count"}
+                        self.assertFalse(credit & evidence.keys())
+
+    def test_go_build_failure_reference_invalidates_run_test_failure(self):
+        required = ["report:TestTotal"]
+        raw = _go_jsonl((("start", "report"), ("run", "report", "TestTotal"), ("fail", "report", "TestTotal")))
+        terminal = {"Action": "fail", "Package": "report", "FailedBuild": "report [report.test]"}
+        raw += b"\n" + json.dumps(terminal).encode()
+        parsed, _ = go_cli.test_report(raw, required)
+        self.assertEqual(parsed, "BLOCKED")
+        process = SimpleNamespace(returncode=1, stdout=raw, stderr=b"")
+        sandbox = SimpleNamespace(project=FIXTURE, execute=lambda command: process)
+        result = go_cli.tests(sandbox, required, entry=".", replay=True)
+        evidence = result["evidence"]
+        self.assertEqual(evidence["observed_tests"], required)
+        self.assertEqual(evidence["failures"], required)
+        self.assertNotIn("failed", evidence)
+        self.assertNotIn("unrelated_failures", evidence)
+        self.assertNotIn("missing_declarations", evidence)
 
     def test_inspection_failure_keeps_the_native_report(self):
         from gate import python_cli
 
-        result = b'{"passed":["test_a.Example.test_ok"],"failed":[],"errors":1,"skips":1,' \
+        result = b'{"start":"test_a.Example.test_ok"}\n{"start":"test_a.Example.test_skip"}\n' \
+                 b'{"start":"test_a.Example.test_xfail"}\n{"start":"test_a.Example.test_xpass"}\n' \
+                 b'{"start":"unittest.loader._FailedTest.test_b"}\n{"error":"unittest.loader._FailedTest.test_b"}\n' \
+                 b'{"passed":["test_a.Example.test_ok"],"failed":[],"errors":1,"skips":1,' \
+                 b'"started":["test_a.Example.test_ok","test_a.Example.test_skip","test_a.Example.test_xfail",' \
+                 b'"test_a.Example.test_xpass","unittest.loader._FailedTest.test_b"],' \
                  b'"skipped":["test_a.Example.test_skip"],"expected_failures":["test_a.Example.test_xfail"],' \
                  b'"unexpected_successes":["test_a.Example.test_xpass"],"errored":["unittest.loader._FailedTest.test_b"],' \
                  b'"missing_dependencies":["unittest.loader._FailedTest.test_b"],"count":5,' \
@@ -146,7 +360,6 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(evidence["unexpected_successes"], ["test_a.Example.test_xpass"])
 
     def test_resource_failure_does_not_hide_a_named_failure(self):
-        from types import SimpleNamespace
         output = SimpleNamespace(
             stdout=b'{"Action":"start","Package":"report"}\n'
                    b'{"Action":"run","Package":"report","Test":"TestExtra"}\n'
@@ -176,39 +389,41 @@ class RunnerTests(unittest.TestCase):
             self.assertNotIn("discovered", evidence)
 
     def test_skip_preserves_successes_only_for_complete_report(self):
-        events = []
-        for action, name in (("start", None), ("run", "TestDisabled"), ("skip", "TestDisabled"),
-                             ("run", "TestExport"), ("pass", "TestExport"), ("pass", None)):
-            event = {"Package": "report", "Action": action}
-            if name:
-                event["Test"] = name
-            events.append(json.dumps(event).encode())
-        status, evidence = go_cli.test_report(b"\n".join(events), ["report:TestExport"])
+        events = (("start", "report"), ("run", "report", "TestDisabled"), ("skip", "report", "TestDisabled"),
+                  ("run", "report", "TestExport"), ("pass", "report", "TestExport"), ("pass", "report"))
+        required = ["report:TestExport"]
+        status, evidence = go_cli.test_report(_go_jsonl(events), required)
         self.assertEqual(status, "BLOCKED")
         self.assertEqual(evidence["passed"], ["report:TestExport"])
         self.assertEqual(evidence["discovered"], ["report:TestDisabled", "report:TestExport"])
-        status, evidence = go_cli.test_report(b"\n".join(events[:-1]), ["report:TestExport"])
+        self.assertEqual(evidence["skipped"], ["report:TestDisabled"])
+        self.assertEqual(evidence["failures"], [])
+        self.assertEqual(evidence["errors"], [])
+        status, evidence = go_cli.test_report(_go_jsonl(events[:-1]), required)
         self.assertEqual(status, "BLOCKED")
         self.assertNotIn("passed", evidence)
         self.assertNotIn("discovered", evidence)
         self.assertEqual(evidence["observed_tests"], ["report:TestDisabled", "report:TestExport"])
 
     def test_passed_includes_all_packages_and_subtests(self):
-        events = []
-        for package in ("report", "other"):
-            for action, name in (("start", None), ("run", "TestExport"),
-                                 ("run", "TestExport/json"), ("pass", "TestExport/json"),
-                                 ("pass", "TestExport"), ("pass", None)):
-                event = {"Package": package, "Action": action}
-                if name:
-                    event["Test"] = name
-                events.append(json.dumps(event).encode())
-        status, evidence = go_cli.test_report(b"\n".join(events), ["report:TestExport"])
+        raw = _go_jsonl((
+            ("start", "report"), ("run", "report", "TestExport"), ("run", "report", "TestExport/json"),
+            ("pause", "report", "TestExport/json"),
+            ("start", "other"), ("run", "other", "TestExport"), ("run", "other", "TestExport/json"),
+            ("pass", "other", "TestExport/json"), ("pass", "other", "TestExport"), ("pass", "other"),
+            ("start", "no_tests"), ("skip", "no_tests"), ("start", "no_runs"), ("pass", "no_runs"),
+            ("cont", "report", "TestExport/json"), ("pass", "report", "TestExport/json"),
+            ("pass", "report", "TestExport"), ("pass", "report"),
+        ))
+        required = ["report:TestExport"]
+        status, evidence = go_cli.test_report(raw, required)
         self.assertEqual(status, "PASS")
         self.assertEqual(evidence["passed"], [
             "other:TestExport", "other:TestExport/json", "report:TestExport", "report:TestExport/json",
         ])
         self.assertEqual(evidence["discovered"], evidence["passed"])
+        result = SimpleNamespace(returncode=0, stdout=raw, stderr=b"")
+        self.assertEqual(go_cli.tests(SimpleNamespace(execute=lambda command: result), required)["status"], "PASS")
 
     def test_same_test_name_in_another_package_cannot_prove_sensitivity(self):
         events = []

@@ -44,7 +44,7 @@ class Workflow(unittest.TestCase):
     def cli(self, action, **data):
         return execute(self.directory, self.root, action, self.run_id, data)
 
-    def freeze(self, *, persist=True):
+    def register_packet(self):
         ticket = self.cli("begin", requirements=self.requirements)["ticket"]
         case = dict(case="yaml", source="request#1", adapter="report", fixture="ids",
                     args=self.profile["allowed_args"][0], reason="preserve type",
@@ -52,6 +52,10 @@ class Workflow(unittest.TestCase):
         packet = dict(assignment=ticket, cases=[case], gaps=[], questions=[])
         current = self.store.read(self.run_id)
         self.store.update(self.run_id, current["revision"], {"packet_hash": digest(packet)})
+        return packet
+
+    def freeze(self, *, persist=True):
+        packet = self.register_packet()
         with self.assertRaises(ValueError):
             self.cli("freeze", packet=dict(packet, gaps=["changed"]), requirements=self.requirements)
         with self.assertRaisesRegex(ValueError, "permanent regression"):
@@ -671,10 +675,14 @@ class Export(unittest.TestCase):
         for outcome in ("skipped", "expected_failures", "unexpected_successes", None):
             with self.subTest(outcome=outcome):
                 report = dict(passed=[], failed=[], errors=1, errored=["b"], missing_dependencies=["b"],
-                              skips=int(outcome == "skipped"), count=1 + int(bool(outcome)))
+                              skips=int(outcome == "skipped"), count=1 + int(bool(outcome)), started=["b"])
+                events = [{"start": "b"}, {"error": "b"}]
                 if outcome:
                     report[outcome] = ["a"]
-                blocked = observation("tests", *python_cli.test_report(canonical(report), []))
+                    report["started"].append("a")
+                    events.append({"start": "a"})
+                raw = b"\n".join(map(canonical, [*events, report]))
+                blocked = observation("tests", *python_cli.test_report(raw, []))
                 if outcome:
                     self.assertEqual(blocked["evidence"][outcome], ["a"])
                 good = [observation("build", "PASS", "ok"),
@@ -693,7 +701,8 @@ class Export(unittest.TestCase):
         from gate import python_cli
 
         self.freeze()
-        raw = canonical(dict(passed=[], failed=[], skips=0, errors=0, count=1, expected_failures=["a"]))
+        raw = b'{"start":"a"}\n' + canonical(dict(passed=[], failed=[], skips=0, errors=0, count=1,
+                                                  started=["a"], expected_failures=["a"]))
         blocked = observation("tests", *python_cli.test_report(raw, []))
         good = [observation("build", "PASS", "ok"), observation("tests", "PASS", {"discovered": ["a"]}),
                 observation("yaml", "PASS", "ok")]
@@ -726,8 +735,11 @@ class Export(unittest.TestCase):
 
                 def run(tree, profile, cases, **kwargs):
                     enabled = (tree / "tests/__init__.py").exists()
-                    raw = canonical(dict(passed=profile["required_tests"], failed=[], skipped=[], skips=0,
-                                         errors=0, count=1 + int(enabled), **{outcome: [name] if enabled else []}))
+                    additional = [name] if enabled else []
+                    started = profile["required_tests"] + additional
+                    report = dict(passed=profile["required_tests"], failed=[], skipped=[], skips=0,
+                                  errors=0, count=len(started), started=started, **{outcome: additional})
+                    raw = b"\n".join(map(canonical, [*({"start": test} for test in started), report]))
                     exit_code = int(enabled and outcome == "unexpected_successes")
                     sandbox = SimpleNamespace(execute=lambda command: SimpleNamespace(stdout=raw, returncode=exit_code))
                     return [observation("build", "PASS", "ok"), python_cli.tests(sandbox, profile["required_tests"])]
@@ -747,10 +759,14 @@ class Export(unittest.TestCase):
                 self.check_python_exception(subtests)
 
     def check_python_exception(self, subtests):
+        import sys
+        from types import SimpleNamespace
         from gate import python_cli
 
         self.profile.update(language="python", entry="report.py", required_tests=["test_report.Export.test_default"])
         (self.directory / "profile.json").write_bytes(canonical([self.profile]))
+        (self.root / "test_report.py").write_text(
+            "import unittest\nclass Export(unittest.TestCase):\n    def test_default(self): pass\n")
         self.new_run()
         self.requirements[0].update(kind="keep", proof="project", regression=self.profile["required_tests"][0])
         ticket = self.cli("begin", requirements=self.requirements)["ticket"]
@@ -760,20 +776,23 @@ class Export(unittest.TestCase):
         extra = self.root / "test_extra.py"
 
         def run(tree, profile, cases, **kwargs):
-            errors = ["test_extra.Export.test_extra"] if (tree / extra.name).exists() else []
-            from types import SimpleNamespace
+            def invoke(command):
+                return subprocess.run([sys.executable, *command[1:]], cwd=tree, capture_output=True, timeout=5)
 
-            raw = canonical(dict(passed=profile["required_tests"], failed=[], skipped=[], skips=0,
-                                 errors=len(errors), errored=errors, count=1 + len(errors),
-                                 subtests=subtests and bool(errors)))
-            sandbox = SimpleNamespace(execute=lambda command: SimpleNamespace(stdout=raw, returncode=int(bool(errors))))
-            return [observation("build", "PASS", "ok"), python_cli.tests(sandbox, profile["required_tests"])]
+            report = python_cli.tests(SimpleNamespace(execute=invoke), profile["required_tests"])
+            return [observation("build", "PASS", "ok"), report]
 
         with patch("gate.runner.run", side_effect=run):
             self.cli("freeze", packet=packet, requirements=self.requirements)
-            extra.write_text("raise RuntimeError")
-            self.assertEqual(self.cli("check")["status"], "FAIL")
-            self.assertIn("test_extra.Export.test_extra", self.store.read(self.run_id)["protected_tests"])
+            body = "with self.subTest(): raise RuntimeError" if subtests else "raise RuntimeError"
+            extra.write_text("import unittest\nclass Export(unittest.TestCase):\n"
+                             f"    def test_extra(self):\n        {body}\n")
+            result = self.cli("check")
+            self.assertEqual(result["status"], "FAIL")
+            self.assertNotIn("failed", result["results"][1]["evidence"])
+            state = self.store.read(self.run_id)
+            self.assertIn("test_extra.Export.test_extra", state["protected_tests"])
+            self.assertIn(extra.name, state["protected_files"])
             extra.unlink()
             with self.assertRaisesRegex(ValueError, "existing test changed"):
                 self.cli("check")
@@ -790,7 +809,9 @@ class Export(unittest.TestCase):
             return go_cli.test_report(b"\n".join(map(canonical, events)), [])
 
         def python(failed, skipped):
-            raw = canonical(dict(passed=[], failed=[failed], skipped=[skipped], skips=1, errors=0, count=2))
+            report = dict(passed=[], failed=[failed], skipped=[skipped], skips=1, errors=0, count=2,
+                          started=[failed, skipped])
+            raw = b"\n".join(map(canonical, [{"start": failed}, {"fail": failed}, {"start": skipped}, report]))
             return python_cli.test_report(raw, [])
 
         for adapter in (go, python):
@@ -824,10 +845,15 @@ class Export(unittest.TestCase):
         fixture = self.root / "testdata" / "value.txt"
         fixture.parent.mkdir()
         fixture.write_text("first")
+        fixture.chmod(0o600)
         good = [observation("build", "PASS", "ok"), observation("tests", "PASS", {"discovered": ["a"]}),
                 observation("yaml", "PASS", "ok")]
         with patch("gate.runner.run", return_value=good):
             self.assertEqual(self.cli("check")["status"], "PASS")
+            fixture.chmod(0o700)
+            with self.assertRaisesRegex(ValueError, "existing test changed"):
+                self.cli("check")
+            fixture.chmod(0o600)
             fixture.write_text("different")
             with self.assertRaisesRegex(ValueError, "existing test changed"):
                 self.cli("check")
@@ -898,6 +924,111 @@ class Export(unittest.TestCase):
                 self.freeze()
             with self.assertRaisesRegex(ValueError, "observations disagree"):
                 self.freeze()
+
+    def test_freeze_rejects_changed_baseline(self):
+        good = [observation(name, "PASS", {"reason": "ok"}) for name in ("build", "tests", "yaml")]
+        fingerprint = snapshot.fingerprint
+        for phase in ("before-run", "during-run", "without-run"):
+            with self.subTest(phase=phase):
+                self.new_run()
+                self.requirements[0]["kind"] = "add" if phase == "without-run" else "keep"
+                data = {"packet": self.register_packet(), "requirements": self.requirements}
+                state = self.store.read(self.run_id)
+                path = Path(state["base_path"]) / "extra"
+
+                def run(*args, **kwargs):
+                    path.write_text("changed")
+                    return good
+
+                def read_live_tree(*args, **kwargs):
+                    current = fingerprint(*args, **kwargs)
+                    if phase == "without-run":
+                        path.write_text("changed")
+                    return current
+
+                if phase == "before-run":
+                    path.write_text("changed")
+                with (patch("gate.runner.run", side_effect=run) as runner,
+                      patch.object(snapshot, "fingerprint", side_effect=read_live_tree)):
+                    with self.assertRaisesRegex(Conflict, "baseline snapshot changed"):
+                        self.cli("freeze", **data)
+                    self.assertEqual(runner.call_count, int(phase == "during-run"))
+                self.assertEqual(self.store.read(self.run_id), state)
+                path.unlink()
+                with patch("gate.runner.run", return_value=good):
+                    self.assertEqual(self.cli("freeze", **data)["status"], "PASS")
+
+    def test_identical_freeze_reuses_only_an_intact_baseline(self):
+        self.requirements[0]["kind"] = "keep"
+        good = [observation(name, "PASS", {"reason": "ok"}) for name in ("build", "tests", "yaml")]
+        with patch("gate.runner.run", return_value=good):
+            self.freeze(persist=False)
+        state = self.store.read(self.run_id)
+        data = {"packet": state["frozen"]["packet"], "requirements": self.requirements}
+        path = Path(state["base_path"]) / "extra"
+        fingerprint = snapshot.fingerprint
+
+        def read_live_tree(*args, **kwargs):
+            current = fingerprint(*args, **kwargs)
+            path.write_text("changed")
+            return current
+
+        with patch("gate.runner.run") as runner:
+            self.assertEqual(self.cli("freeze", **data)["tests"], digest(state["frozen"]))
+            self.assertEqual(self.store.read(self.run_id), state)
+            with (patch.object(snapshot, "fingerprint", side_effect=read_live_tree),
+                  self.assertRaisesRegex(Conflict, "baseline snapshot changed")):
+                self.cli("freeze", **data)
+            with self.assertRaisesRegex(Conflict, "baseline snapshot changed"):
+                self.cli("begin", requirements=self.requirements)
+            path.unlink()
+            self.assertEqual(self.cli("freeze", **data)["tests"], digest(state["frozen"]))
+            runner.assert_not_called()
+        self.assertEqual(self.store.read(self.run_id), state)
+
+    def test_unavailable_baseline_has_safe_error(self):
+        self.freeze()
+        state = self.store.read(self.run_id)
+        base = Path(state["base_path"])
+        moved = base.rename(base.with_suffix(".moved"))
+        with self.assertRaisesRegex(ValueError, "^baseline snapshot unavailable$"):
+            self.cli("check")
+        base.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "^baseline snapshot unavailable$"):
+            self.cli("check")
+        self.assertEqual(self.store.read(self.run_id), state)
+
+    def test_check_does_not_publish_observations_after_baseline_change(self):
+        self.requirements[0]["kind"] = "keep"
+        good = [observation("build", "PASS", "ok"),
+                observation("tests", "PASS", {"discovered": ["a"], "passed": ["a"]}),
+                observation("yaml", "PASS", "ok")]
+        with patch("gate.runner.run", return_value=good):
+            self.freeze()
+        state = self.store.read(self.run_id)
+        path = Path(state["base_path"]) / "main.go"
+        original = path.read_bytes()
+        fingerprint = snapshot.fingerprint
+
+        with patch("gate.runner.run", return_value=good) as runner:
+            def read_live_tree(*args, **kwargs):
+                current = fingerprint(*args, **kwargs)
+                if runner.called:
+                    path.write_bytes(original + b"\n// Changed during check\n")
+                return current
+
+            with (patch.object(snapshot, "fingerprint", side_effect=read_live_tree),
+                  self.assertRaisesRegex(Conflict, "baseline snapshot changed")):
+                self.cli("check")
+            runner.assert_called_once()
+        aborted = self.store.read(self.run_id)
+        self.assertIsNone(aborted["result"])
+        for field in ("frozen", "freeze_history", "baseline_history"):
+            self.assertEqual(aborted[field], state[field])
+
+        path.write_bytes(original)
+        with patch("gate.runner.run", return_value=good):
+            self.assertEqual(self.cli("check")["status"], "PASS")
 
     def test_baseline_cleanup_and_free_diagnostics(self):
         from timmy_gate import compare_baseline
@@ -1050,14 +1181,22 @@ class Export(unittest.TestCase):
         self.cli("pause", requirement="C1", question="Which format?")
         self.hook.pause(Turn(self.run_id, str(self.root)), "Which format?")
         previous = self.run_id
+        parent = self.store.read(previous)
         self.new_run()
         with self.assertRaisesRegex(ValueError, "isolated tester"):
             self.cli("begin", requirements=[dict(self.requirements[0], expect="JSON", kind="change",
                                                  basis="clarification", replaces=[digest(old)])], continue_from=previous)
         self.assertIn(previous, self.store.paused("session", self.root))
+        extra = Path(parent["base_path"]) / "extra"
+        extra.write_text("changed")
+        with self.assertRaisesRegex(Conflict, "baseline snapshot changed"):
+            self.cli("begin", requirements=self.requirements, continue_from=previous)
+        self.assertIn(previous, self.store.paused("session", self.root))
+        extra.unlink()
         resumed = self.cli("begin", requirements=self.requirements, continue_from=previous)
         self.assertTrue(resumed["reuse_packet"])
-        packet = self.store.read(previous)["frozen"]["packet"]
+        self.assertEqual(self.store.read(self.run_id)["base_copy"], parent["base_copy"])
+        packet = parent["frozen"]["packet"]
         (self.root / "second").write_text("second")
         with self.assertRaises(Conflict):
             self.cli("freeze", packet=packet, requirements=self.requirements)

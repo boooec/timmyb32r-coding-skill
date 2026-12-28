@@ -5,9 +5,11 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from gate import snapshot
+from gate import go_cli, runner, snapshot
+from gate.contracts import observation
 
 
 class SnapshotTests(unittest.TestCase):
@@ -117,6 +119,56 @@ class SnapshotTests(unittest.TestCase):
         self.assertNotEqual(renamed, executable)
         (self.root / "moved").unlink()
         self.assertNotEqual(snapshot.fingerprint(self.root), renamed)
+
+    def test_runner_uses_the_execute_bit_recorded_by_the_snapshot(self):
+        snapshot.capture(self.root, self.copy)
+        captured = self.copy / "app"
+        regular = snapshot.copy_digest(self.copy)
+        captured.chmod(0o700)
+        executable = snapshot.copy_digest(self.copy)
+        self.assertNotEqual(regular, executable)
+
+        for mode, expected_digest, expected_mode in (
+            (0o600, regular, 0o444),
+            (0o610, regular, 0o444),
+            (0o601, regular, 0o444),
+            (0o611, regular, 0o444),
+            (0o700, executable, 0o555),
+            (0o755, executable, 0o555),
+        ):
+            with self.subTest(mode=oct(mode)):
+                captured.chmod(mode)
+                self.assertEqual(snapshot.copy_digest(self.copy), expected_digest)
+                project = self.copy.with_name(f"runner-{mode:o}")
+                runner._copy_project(self.copy, project)
+                self.assertEqual((project / "app").stat().st_mode & 0o777, expected_mode)
+
+    def test_baseline_replay_preserves_test_data_modes(self):
+        testdata = self.root / "testdata"
+        testdata.mkdir()
+        helper = testdata / "helper"
+        helper.write_text("#!/bin/sh\nexit 0\n")
+        helper.chmod(0o700)
+        (testdata / "value.txt").write_text("value")
+        snapshot.capture(self.root, self.copy)
+        project = self.root.with_name("candidate")
+        runner._copy_project(self.copy, project)
+        sandbox = SimpleNamespace(project=project, image="fixture", cleanup=None, large_go=False)
+        regressions = ["report:TestExport"]
+
+        def inspect(adapter, container, required, **kwargs):
+            testdata = container.project / "testdata"
+            self.assertEqual((testdata / "helper").stat().st_mode & 0o777, 0o555)
+            self.assertEqual((testdata / "value.txt").stat().st_mode & 0o777, 0o444)
+            return observation("tests", "PASS", {"passed": required})
+
+        candidate = inspect(go_cli, sandbox, regressions)
+        with (patch.object(runner, "_Sandbox",
+                           side_effect=lambda image, tree, *args, **kwargs: SimpleNamespace(project=tree)),
+              patch.object(runner, "_tests", side_effect=inspect)):
+            result = runner._sensitivity(go_cli, sandbox, self.copy, regressions, candidate)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["evidence"]["baseline_regression"]["status"], "PASS")
 
     def test_bad_inputs_block_capture_without_partial_output(self):
         bad = self.root / "bad"

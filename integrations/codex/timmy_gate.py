@@ -87,6 +87,17 @@ def _check_packet_interface(state, data):
         raise ValueError("The tester already accepted the interface")
 
 
+def _verified_baseline(state) -> Path:
+    baseline = Path(state["base_path"])
+    try:
+        actual = snapshot.copy_digest(baseline)
+    except (OSError, ValueError) as cause:
+        raise ValueError("baseline snapshot unavailable") from cause
+    if actual != state["base_copy"]:
+        raise Conflict("baseline snapshot changed")
+    return baseline
+
+
 def begin(store, state, root, data):
     profile = profile_for(store.database.parent, root)
     requirements = project_requirements(data["requirements"], profile)
@@ -94,7 +105,7 @@ def begin(store, state, root, data):
     previous = data.get("continue_from")
     store.require_continuation(state, previous)
     if state.get("ticket"):
-        replacements(Path(state["base_path"]), requirements)
+        replacements(_verified_baseline(state), requirements)
         if data.get("replace_ticket"):
             return replace_assignment(store, state, root, data, requirements, profile)
         if state.get("failed_ticket") == state["ticket"]:
@@ -107,9 +118,8 @@ def begin(store, state, root, data):
     ticket = secrets.token_hex(16)
     if previous:
         parent = store.read(previous)
-        base = Path(parent["base_path"])
-        if not base.is_dir() or base.is_symlink() or snapshot.copy_digest(base) != parent["base_copy"]:
-            raise ValueError("original snapshot missing")
+        base = _verified_baseline(parent)
+        base_copy = parent["base_copy"]
         if parent["environment"] != state["environment"]:
             raise Conflict("profile changed before continuation")
     else:
@@ -117,9 +127,10 @@ def begin(store, state, root, data):
         if snapshot.capture(root, base, profile=profile) != state["baseline"]:
             shutil.rmtree(base)
             raise Conflict("baseline changed before begin")
+        base_copy = snapshot.copy_digest(base)
     replacements(base, requirements)
     fields = {"requirements": requirements, "ticket": ticket, "base_path": str(base),
-              "base_copy": snapshot.copy_digest(base), "start_tree": snapshot.fingerprint(root, profile=profile)}
+              "base_copy": base_copy, "start_tree": snapshot.fingerprint(root, profile=profile)}
     if fields["start_tree"] != (parent["pause"]["tree"] if previous else state["baseline"]):
         raise Conflict("tree changed during begin")
     prior = (parent.get("frozen") or parent.get("previous_frozen")) if previous else None
@@ -206,6 +217,7 @@ def check_baseline(state, profile, frozen, store=None):
     before = run(Path(state["base_path"]), dict(profile, required_tests=retained), checks)
     revision = state.get("revision")
     if store is not None:
+        _verified_baseline(state)
         key = digest([state["baseline"], state["environment"], checks, retained])
         history = state.get("freeze_history", {})
         compare_baseline(before, [], history.get(key, {}).values())
@@ -287,9 +299,9 @@ def freeze(store, state, root, profile, data):
     if digest(packet) != state["packet_hash"]:
         raise ValueError("tester response differs from recorded response")
     requirements = project_requirements(data["requirements"], profile)
-    replacements(Path(state["base_path"]), requirements)
     if snapshot.fingerprint(root, profile=profile) != state["start_tree"]:
         raise Conflict("freeze before editing the project")
+    replacements(_verified_baseline(state), requirements)
     checks = cases.validate(packet, state["ticket"], requirements, profile)
     deferred = planned_regressions(requirements, profile)
     covers = coverage(requirements, checks, data.get("covers"))
@@ -444,8 +456,7 @@ def check(store, state, root, profile):
     environment = environment_hash(profile)
     candidate = snapshot.fingerprint(root, profile=profile)
     key = check_key(state, candidate, environment)
-    if snapshot.copy_digest(Path(state["base_path"])) != state["base_copy"]:
-        raise Conflict("baseline snapshot changed")
+    baseline = _verified_baseline(state)
     if accepted(state, candidate, environment):
         result = state["result"]
         if store.review_current(state):
@@ -457,7 +468,6 @@ def check(store, state, root, profile):
     if snapshot.capture(root, tree, profile=profile) != candidate:
         raise Conflict("candidate changed before execution")
     copy = snapshot.copy_digest(tree)
-    baseline = Path(state["base_path"])
     paths = snapshot.changed_paths(baseline, tree)
     test_files = {"go": go_cli.TEST_FILES, "python": python_cli.TEST_FILES}[profile["language"]]
     protected = snapshot.test_files(baseline, test_files)
@@ -520,6 +530,7 @@ def check(store, state, root, profile):
                               requirements=digest(frozen["requirements"]), tests=digest(checks)),
                   required=required, results=results, paths=paths, stage="now", deferred=frozen["deferred"],
                   inspection=[c for c in frozen["requirements"] if c.get("proof") == "inspection"])
+    _verified_baseline(state)
     completed = store.finish(state["run"], attempt["revision"], attempt["attempt"], key, result)
     return completed["result"]
 

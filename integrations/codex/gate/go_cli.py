@@ -63,19 +63,22 @@ def tests(sandbox, required, *, entry=None, replay=False):
     invocation = ["go", "test", "-count=1", "-json", _target(entry) if entry else "./..."]
     result = sandbox.execute(invocation)
     status, evidence = test_report(result.stdout, required)
-    if result.returncode:
-        if result.returncode != 1 or status != "FAIL":
-            failure = _failure("tests", invocation, result)
-            if replay and entry and result.returncode == 1 and not result.stderr:
-                missing = _missing_declarations(result.stdout, sandbox.project, entry, required)
-                if missing:
-                    evidence.update(failed=sorted(missing), missing_declarations=missing, unrelated_failures=[])
-            failure["evidence"] = {**evidence, **failure["evidence"]}
-            failure["evidence"]["observed_tests"] = evidence.get("observed_tests", evidence.get("discovered", []))
-            failure["evidence"]["incomplete_test_run"] = bool(failure["evidence"]["observed_tests"])
-            return failure
-    elif status == "FAIL":
-        return observation("tests", "BLOCKED", {**evidence, "reason": "inconsistent Go test exit"})
+    if "discovered" in evidence and result.returncode != int(bool(evidence["failures"])):
+        return observation("tests", "BLOCKED", {
+            "reason": "inconsistent Go test exit", "command": invocation, "exit": result.returncode,
+            "observed_tests": evidence["discovered"], "failures": evidence["failures"],
+            "skipped": evidence["skipped"], "incomplete_test_run": True,
+        })
+    if result.returncode and status != "FAIL":
+        failure = _failure("tests", invocation, result)
+        if replay and entry and result.returncode == 1 and not result.stderr:
+            missing = _missing_declarations(result.stdout, sandbox.project, entry, required)
+            if missing:
+                evidence.update(failed=sorted(missing), missing_declarations=missing, unrelated_failures=[])
+        failure["evidence"] = {**evidence, **failure["evidence"]}
+        failure["evidence"]["observed_tests"] = evidence.get("observed_tests", evidence.get("discovered", []))
+        failure["evidence"]["incomplete_test_run"] = bool(failure["evidence"]["observed_tests"])
+        return failure
     return observation("tests", status, {"command": invocation, **evidence})
 
 
@@ -131,38 +134,36 @@ def _client_declarations(raw):
 
 def _missing_declarations(raw, tree, entry, required):
     """Only direct references from the required tests can explain a failed baseline build."""
-    events, partial, invalid = _events(raw, include_build=True)
-    if invalid or partial["observed_tests"] or not required:
+    events, _, invalid = _events(raw, include_build=True)
+    if invalid or not required:
         return {}
     packages = {name.partition(":")[0] for name in required}
     if len(packages) != 1:
         return {}
     target, = packages
+    if any("Test" in event or event.get("Package", target) != target for event in events):
+        return {}
+    build_end = next((index for index, event in enumerate(events) if event["Action"] != "build-output"), len(events))
+    if len(events) < build_end + 3:
+        return {}
+    build, start, *outputs, fail = events[build_end:]
+    import_path = build.get("ImportPath")
+    if (import_path not in (f"{target} [{target}.test]", f"{target}_test [{target}.test]")
+            or build["Action"] != "build-fail" or start["Action"] != "start" or fail["Action"] != "fail"
+            or fail.get("FailedBuild") != import_path or any(event["Action"] != "output" for event in outputs)
+            or any("Package" not in event for event in events[build_end + 1:])):
+        return {}
     missing = {}
-    diagnostics = set()
-    failed_builds = set()
-    package_failed = False
-    for event in events:
-        if event["Action"] == "build-fail":
-            name = event.get("ImportPath")
-            if not isinstance(name, str) or not name.endswith(f" [{target}.test]"):
-                return {}
-            failed_builds.add(name)
-        if event["Action"] == "fail":
-            package_failed = event.get("Package") == target and event.get("FailedBuild") in failed_builds
-        if event["Action"] != "build-output":
-            continue
+    for event in events[:build_end]:
         output = event.get("Output")
-        name = event.get("ImportPath")
-        if not isinstance(output, str) or not isinstance(name, str) or not name.endswith(f" [{target}.test]"):
+        if not isinstance(output, str) or event.get("ImportPath") != import_path:
             return {}
         output = output.rstrip("\n")
-        if output == "# " + name:
+        if output == "# " + import_path:
             continue
         match = _UNDEFINED.fullmatch(output)
         if not match:
             return {}
-        diagnostics.add(name)
         path = Path(match["file"])
         if not path.name.endswith("_test.go") or path.parent not in (Path("."), Path(entry)):
             return {}
@@ -178,15 +179,13 @@ def _missing_declarations(raw, tree, entry, required):
         name = f"{target}:{test[1]}"
         symbol = match["symbol"] or match["method"]
         missing.setdefault(name, []).append(symbol)
-    if not package_failed or diagnostics != failed_builds:
-        return {}
     return missing if set(missing) == set(required) else {}
 
 
 def test_report(raw, required):
     """Require paired test and package events, including named regressions."""
-    packages = set()
-    running = set()
+    packages = {}
+    tested_packages = set()
     passed = set()
     failed = set()
     skipped = set()
@@ -197,30 +196,44 @@ def test_report(raw, required):
             action = event["Action"]
             package = event["Package"]
             name = event.get("Test")
-            if action == "start" and not name and package not in packages:
-                packages.add(package)
-            elif package not in packages:
+            if "FailedBuild" in event:
+                raise ValueError("unexpected build failure")
+            if not isinstance(package, str) or not package:
+                raise ValueError("invalid package name")
+            if "Test" in event and (not isinstance(name, str) or not name):
+                raise ValueError("invalid test name")
+            if action == "start" and name is None and package not in packages:
+                packages[package] = set()
+                continue
+            running = packages.get(package)
+            if running is None:
                 raise ValueError("unexpected package")
-            elif action == "run" and name and (package, name) not in running | passed | failed | skipped:
-                running.add((package, name))
+            test = (package, name)
+            if action == "run" and name:
+                if name in running or any(test in outcomes for outcomes in (passed, failed, skipped)):
+                    raise ValueError("unexpected test run")
+                running.add(name)
+                tested_packages.add(package)
             elif action in ("pass", "fail", "skip") and name:
+                running.remove(name)
                 if action == "fail":
-                    failed.add((package, name))
+                    failed.add(test)
                     failed_packages.add(package)
                 elif action == "skip":
-                    skipped.add((package, name))
+                    skipped.add(test)
                 else:
-                    passed.add((package, name))
-                running.remove((package, name))
-            elif action in ("pass", "skip", "fail") and not name:
+                    passed.add(test)
+            elif action in ("pass", "skip", "fail"):
+                if running or (action == "skip" and package in tested_packages):
+                    raise ValueError("unexpected package result")
                 if (action == "fail") != (package in failed_packages):
                     raise ValueError("unexpected package result")
-                packages.remove(package)
+                packages[package] = None
             elif action not in ("output", "pause", "cont"):
                 raise ValueError("unexpected event")
     except (KeyError, TypeError, ValueError, RecursionError):
         invalid = True
-    if invalid or running or packages or not (passed or failed or skipped):
+    if invalid or any(running is not None for running in packages.values()) or not (passed or failed or skipped):
         return "BLOCKED", {"reason": "incomplete or invalid Go test report",
                            "incomplete_test_run": True, **partial}
 

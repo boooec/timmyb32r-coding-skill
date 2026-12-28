@@ -1,4 +1,4 @@
-"""One disposable, filesystem-confined Codex tester for the local report pilot."""
+"""One disposable, filesystem-confined Codex tester for a public request."""
 import ipaddress
 import os
 import re
@@ -6,6 +6,7 @@ import socket
 import stat
 import subprocess
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 
@@ -76,7 +77,7 @@ def _native(env, account):
         "--ignore-user-config", "--no-read-memories", "--sandbox", "read-only", "--disable", "code_mode_host",
         "-c", 'approval_policy="never"', "-c", "features.shell_tool=false", "-c", "features.apps=false",
         "-c", "features.plugins=false", "-c", "features.memories=false", "-c", "features.multi_agent_v2=false",
-        "-c", "features.request_permissions_tool=false", "--model", "gpt-6.2-sol", "--effort", "low",
+        "-c", "features.request_permissions_tool=false", "--model", "gpt-6.2-sol", "--effort", "medium",
     ]
     return profile, params, flags
 
@@ -111,7 +112,33 @@ wire_api = "responses"
     return '(allow network-outbound (remote ip (param "server")))', ["-D", f"server=localhost:{match[1]}"], []
 
 
-def _run(home, binary, prompt):
+def _usage(output):
+    """Keep usage even if the completed turn is later rejected for using a tool."""
+    for line in reversed(output.splitlines()):
+        try:
+            event = decode(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(event, dict) and event.get("type") == "turn.completed":
+            usage = event.get("usage")
+            if isinstance(usage, dict):
+                return {name: value for name, value in usage.items()
+                        if name.endswith("_tokens") and type(value) is int and value >= 0}
+            break
+    return None
+
+
+def _record_failure(record, stdout, stderr):
+    if record is None:
+        return
+    record["usage"] = _usage(stdout or b"")
+    error = ((stdout or b"") + (stderr or b"")).lower()
+    if any(marker in error for marker in (b"usage limit", b"usage_limit", b"rate limit", b"rate_limit",
+                                           b"ratelimitexceeded", b"quota exceeded")):
+        record["quota_exhausted"] = True
+
+
+def _run(home, binary, prompt, *, record=None):
     env = {"HOME": str(home), "TMPDIR": str(home), "PATH": "/usr/bin:/bin"}
     account = os.environ.get("TIMMY_TESTER_CODEX_HOME")
     url = os.environ.get("TIMMY_TESTER_BASE_URL")
@@ -126,8 +153,11 @@ def _run(home, binary, prompt):
     try:
         result = subprocess.run(args, cwd=home, env=env, input=prompt, capture_output=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as error:
+        if isinstance(error, subprocess.TimeoutExpired):
+            _record_failure(record, error.output, error.stderr)
         raise ValueError("isolated tester unavailable") from error
     if result.returncode:
+        _record_failure(record, result.stdout, result.stderr)
         raise ValueError("isolated tester failed")
     return result.stdout
 
@@ -162,13 +192,28 @@ def _packet(output):
     return packet
 
 
-def generate(request: dict) -> dict:
+def generate(request: dict, *, record=None) -> dict:
     """Start a fresh session with the public request as its sole input."""
-    binary = Path(os.environ.get("TIMMY_TESTER_CODEX", ""))
-    if not binary.is_absolute():
-        raise ValueError("invalid isolated tester configuration")
-    binary = binary.resolve(strict=True)
-    prompt = _instructions().encode() + b"\n" + canonical(request)
-    # Resolve the macOS temporary directory symlink before passing the sandbox path.
-    with tempfile.TemporaryDirectory(dir=Path("/tmp").resolve()) as directory:
-        return _packet(_run(Path(directory), binary, prompt))
+    start = time.monotonic()
+    if record is not None:
+        record.update(inputs=request, prompt=None, usage=None, packet=None)
+    try:
+        binary = Path(os.environ.get("TIMMY_TESTER_CODEX", ""))
+        if not binary.is_absolute():
+            raise ValueError("invalid isolated tester configuration")
+        binary = binary.resolve(strict=True)
+        prompt = _instructions().encode() + b"\n" + canonical(request)
+        if record is not None:
+            record["prompt"] = prompt.decode()
+        # Resolve the macOS temporary directory symlink before passing the sandbox path.
+        with tempfile.TemporaryDirectory(dir=Path("/tmp").resolve()) as directory:
+            output = _run(Path(directory), binary, prompt, record=record)
+        if record is not None:
+            record["usage"] = _usage(output)
+        packet = _packet(output)
+        if record is not None:
+            record["packet"] = packet
+        return packet
+    finally:
+        if record is not None:
+            record["elapsed_seconds"] = time.monotonic() - start

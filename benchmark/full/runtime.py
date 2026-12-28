@@ -1,0 +1,269 @@
+"""Use the existing Codex login with one isolated profile per participant and project."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tomllib
+
+from integrations.codex.gate import client, contracts
+
+from . import artifacts
+
+
+MODEL = "gpt-6.2-sol"
+EFFORT = "medium"
+PERMISSIONS = "benchmark"
+RUN_SECONDS = 1800
+REPO = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class Runtime:
+    binary: Path
+    python: Path
+    account: Path
+    tester: Path
+    ca: Path
+    docker: str
+    storage: Path
+
+    @classmethod
+    def local(cls, storage):
+        account = Path.home() / ".codex"
+        config = tomllib.loads((account / "config.toml").read_text())
+        mcp = config["mcp_servers"]["timmy"]
+        settings = mcp["env"]
+        binary = Path(settings["TIMMY_TESTER_CODEX"])
+        tester = Path(settings["TIMMY_TESTER_CODEX_HOME"])
+        ca = Path(settings["CODEX_CA_CERTIFICATE"])
+        python = Path(mcp["command"])
+        for path in (binary, python, ca, account / "auth.json", tester / "auth.json"):
+            if not path.is_absolute() or not path.is_file():
+                raise ValueError(f"Недоступен компонент Codex {path.name}")
+        if (account / "auth.json").stat().st_uid != os.getuid() or tester.samefile(account):
+            raise ValueError("Нужны отдельные профили автора и тестировщика")
+        docker = os.environ.get("DOCKER_HOST") or settings["DOCKER_HOST"]
+        if not docker.startswith("unix:///"):
+            raise ValueError("Нужен локальный Docker")
+        return cls(binary, python, account, tester, ca, docker, storage)
+
+    def identity(self):
+        with self.binary.open("rb") as stream:
+            binary = hashlib.file_digest(stream, "sha256").hexdigest()
+        return {
+            "model": MODEL, "effort": EFFORT,
+            "cli": subprocess.check_output([self.binary, "--version"], text=True).strip(),
+            "binary": binary,
+            "hooks": hashlib.sha256((self.account / "hooks.json").read_bytes()).hexdigest(),
+            "timeout_seconds": RUN_SECONDS,
+        }
+
+    def environment(self, home):
+        scratch = home / "tmp"
+        scratch.mkdir(mode=0o700, exist_ok=True)
+        return {
+            "HOME": str(home), "CODEX_HOME": str(home / ".codex"), "TMPDIR": str(scratch),
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            "LANG": "en_US.UTF-8", "CODEX_CA_CERTIFICATE": str(self.ca),
+            "GOWORK": "off", "CGO_ENABLED": "0", "GOTOOLCHAIN": "local", "GOPROXY": "off",
+            "GOCACHE": str(scratch / "go-cache"), "PYTHONDONTWRITEBYTECODE": "1",
+            "XDG_CACHE_HOME": str(scratch / "cache"),
+        }
+
+
+def _verified_hooks(runtime, home):
+    """Reuse only existing approvals for the user's exact hook definitions."""
+    origin = runtime.account / "hooks.json"
+    target = home / ".codex/hooks.json"
+    registered = artifacts.read_json(origin)
+    if registered != artifacts.read_json(target):
+        raise ValueError("Настроенные хуки отличаются от проверенной установки Codex")
+    config = tomllib.loads((runtime.account / "config.toml").read_text())
+    state = config["hooks"]["state"]
+    lines = []
+    for event in client.expected_hooks(registered):
+        key = "".join("_" + c.lower() if c.isupper() else c for c in event)
+        suffix = f":{key}:0:0"
+        value = state[str(origin) + suffix]["trusted_hash"]
+        lines.append(f"[hooks.state.{json.dumps(str(target) + suffix)}]\ntrusted_hash = {json.dumps(value)}")
+    return "\n".join(lines)
+
+
+def _install_gate(runtime, frozen, home, project, profile):
+    source = frozen / "integrations/codex"
+    config = home / "project.json"
+    artifacts.write_json(config, {**profile, "root": str(project), "transport": "mcp"})
+    command = [runtime.python, "-I", "-B", source / "install_gate.py", "--live", "--profile", config]
+    subprocess.run(command, cwd=home, env=runtime.environment(home), check=True, timeout=60)
+    _check_client_environment(runtime, home)
+    return _verified_hooks(runtime, home)
+
+
+def _check_client_environment(runtime, home):
+    """The driver confirms Stop in its own interpreter. Compare it to the installed gate before billing."""
+    directory = home / ".cache/timmy-review"
+    installed = home / ".local/share/timmy-review/live"
+    path = directory / "profile.json"
+    profile, = artifacts.read_json(path)
+    command = [
+        runtime.python, "-I", "-B", "-c",
+        "import sys; sys.path.insert(0,sys.argv[1]); from gate import contracts; "
+        "print(contracts.environment_hash(contracts.decode(open(sys.argv[2],'rb').read())[0]))",
+        installed, path,
+    ]
+    actual = subprocess.check_output(command, cwd=home, env=runtime.environment(home), text=True, timeout=15)
+    if actual.strip() != contracts.environment_hash(profile):
+        raise ValueError("Клиент и установленный Quality Gate используют разные версии кода или Python")
+
+
+def _toml(items):
+    return "\n".join(f"{json.dumps(k)} = {json.dumps(v, ensure_ascii=False)}" for k, v in items.items())
+
+
+def _mcp(runtime, home, project):
+    server = home / ".local/share/timmy-review/live/gate_mcp.py"
+    settings = {
+        **runtime.environment(home), "DOCKER_HOST": runtime.docker,
+        "TIMMY_TESTER_CODEX": str(runtime.binary), "TIMMY_TESTER_CODEX_HOME": str(runtime.tester),
+    }
+    return f"""
+[mcp_servers.timmy]
+command = {json.dumps(str(runtime.python))}
+args = {json.dumps(["-I", "-B", str(server)])}
+cwd = {json.dumps(str(project))}
+default_tools_approval_mode = "approve"
+tool_timeout_sec = 600
+startup_timeout_sec = 30
+
+[mcp_servers.timmy.env]
+{_toml(settings)}
+"""
+
+
+def _config(runtime, home, project, arm, participant, instructions, approval):
+    # The author must not see the evaluator, other attempts or credentials.
+    if (project.is_relative_to(runtime.storage) or project.is_relative_to(runtime.account.parent)
+            or project.is_relative_to(home) or home.is_relative_to(project)):
+        raise ValueError("Рабочая копия должна лежать отдельно от хранилища и профиля пользователя")
+    permissions = {
+        ":root": "deny", ":minimal": "read", ":tmpdir": "deny", ":slash_tmp": "deny",
+        "/opt/homebrew": "read", str(home / ".agents/skills"): "read", str(home / "tmp"): "write",
+    }
+    if arm == "timmy":
+        permissions[str(home / ".cache/timmy-review")] = "read"
+        for name in ("review.sqlite3", "profile.json", "installation.json", "tester"):
+            permissions[str(home / ".cache/timmy-review" / name)] = "deny"
+    extra = _mcp(runtime, home, project) if arm == "timmy" else participant.get("config", "")
+    return f"""model = {json.dumps(MODEL)}
+model_reasoning_effort = {json.dumps(EFFORT)}
+approval_policy = "never"
+web_search = "disabled"
+default_permissions = "{PERMISSIONS}"
+developer_instructions = {json.dumps(instructions, ensure_ascii=False)}
+
+[features]
+hooks = {str(arm == "timmy").lower()}
+multi_agent_v2 = true
+memories = false
+apps = false
+plugins = false
+js_repl = false
+
+[agents]
+max_threads = 6
+max_depth = 1
+
+[projects.{json.dumps(str(project))}]
+trust_level = "trusted"
+
+[permissions.{PERMISSIONS}]
+extends = ":workspace"
+[permissions.{PERMISSIONS}.filesystem]
+{_toml(permissions)}
+
+{extra}
+{approval}
+"""
+
+
+def provision(runtime, frozen, home, project, arm, participant, profile):
+    """Install one participant into a fresh environment outside the measured project."""
+    from . import profiles
+
+    home.mkdir(mode=0o700, parents=True)
+    codex = home / ".codex"
+    codex.mkdir(mode=0o700)
+    instructions = profiles.install(arm, frozen, home)
+    approval = ""
+    if arm == "timmy":
+        approval = _install_gate(runtime, frozen, home, project, profile)
+        instructions = (
+            "Use $timmy-code-style and $timmy-posd for every task. Follow the strict Quality Gate and both "
+            "review pairs. Use the actual request verbatim for begin. Register the public behavior under test, "
+            "one requirement per distinct source quotation. Group cases sharing a quotation. Name the requested "
+            "regression test for each new behavior. Preservation of existing files, running the tests and the "
+            "review process are verified by the gate itself, outside the tester's client contract. "
+            "Use a single read-only command at a time for inspection and apply_patch for edits. Run the "
+            "checks through MCP. Pass the approved paths, check results, and instructions to the reviewers."
+        )
+    artifacts.write_text(codex / "config.toml",
+                         _config(runtime, home, project, arm, participant, instructions, approval))
+    # The login stays in its original store, inaccessible to author tools.
+    (codex / "auth.json").symlink_to(runtime.account / "auth.json")
+    return runtime.environment(home)
+
+
+@contextmanager
+def server(runtime, root, env, *, observe=None):
+    process = subprocess.Popen([runtime.binary, "app-server", "--stdio"], cwd=root, env=env,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        yield client.Client(process, observe=observe)
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def verify_session(runtime, project, home, arm, env):
+    """Prove the author can read the project but cannot see neighbouring data."""
+    with server(runtime, project, env) as connection:
+        thread, session = connection.start(project, permissions=PERMISSIONS)
+        params = dict(threadId=thread)
+        listing = connection.request("hooks/list", params)["data"]
+        tools = connection.request("mcpServerStatus/list", {})["data"]
+        servers = {item["name"]: set(item.get("tools", {})) for item in tools}
+        if arm == "timmy":
+            directory = home / ".cache/timmy-review"
+            manifest = artifacts.read_json(directory / "installation.json")
+            client.verify_files(manifest)
+            connection.bind(directory, client.digest(session), thread, project, manifest)
+            if servers != {"timmy": {"gate"}}:
+                raise ValueError("Нет изолированного инструмента Quality Gate")
+        elif len(listing) != 1 or listing[0]["hooks"] or listing[0]["warnings"] or listing[0]["errors"] or servers:
+            raise ValueError("В профиль конкурента попали сторонние хуки или MCP")
+        markers = [project / "public.probe", home / ".codex/private.probe",
+                   project.parent / "neighbour.probe", runtime.storage / "evaluator.probe"]
+        created = []
+        try:
+            for marker in markers:
+                marker.touch(exist_ok=False)
+                created.append(marker)
+            for n, marker in enumerate(markers):
+                result = connection.request("command/exec", {
+                    "command": ["/bin/cat", str(marker)], "cwd": str(project),
+                    "permissionProfile": PERMISSIONS, "timeoutMs": 4000,
+                })
+                if (result["exitCode"] == 0) != (n == 0):
+                    raise ValueError(f"Изоляция проекта не подтверждена для {marker.name}")
+        finally:
+            for marker in created:
+                marker.unlink(missing_ok=True)
+        return {"arm": arm, "hooks": len(listing[0]["hooks"]), "servers": sorted(servers), "isolated": True}

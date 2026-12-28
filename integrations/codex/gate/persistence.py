@@ -148,7 +148,7 @@ def _check_receipt(store, root, run, row):
     profile = _profile(directory, root)
     if (not profile or profile["root"] != str(root) or digest(str(root)) != data["root"]
             or contracts.environment_hash(profile) != data["environment"]
-            or snapshot.fingerprint(root) != data["candidate"]):
+            or snapshot.fingerprint(root, profile=profile) != data["candidate"]):
         return {"status": "STALE", "reason": "Изменились проект или окружение"}
     if not store.receipt_copies_match(run, data):
         return {"status": "STALE", "reason": "Снимок ревью изменился."}

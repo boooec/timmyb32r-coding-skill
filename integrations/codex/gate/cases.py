@@ -1,7 +1,8 @@
-"""Independent, data-only process cases."""
+"""Authorize and compare independent process observations."""
 from collections import Counter
 from itertools import islice
 
+from . import project
 from .contracts import canonical, decode
 
 
@@ -90,7 +91,20 @@ def calibrate(expect):
             raise ValueError("array multiplicity calibration failed")
 
 
+def authorize(case, profile):
+    if case["adapter"] != profile["adapter"] or case["fixture"] != profile["fixture"]:
+        raise ValueError("unapproved invocation")
+    if project.enabled(profile):
+        project.validate_client(profile, case["args"])
+        if case["expect"]["exit"] == 125:
+            raise ValueError("reserved container exit code")
+    elif case["args"] not in profile["allowed_args"]:
+        raise ValueError("unapproved invocation")
+    calibrate(case["expect"])
+
+
 def validate(packet, assignment, requirements, profile):
+    project.validate_profile(profile)
     if len(canonical(packet)) > 16384 or packet["assignment"] != assignment:
         raise ValueError("wrong assignment or oversized packet")
     if packet["gaps"] or packet["questions"]:
@@ -106,13 +120,10 @@ def validate(packet, assignment, requirements, profile):
         if not isinstance(name, str) or not name or name in ids:
             raise ValueError("duplicate or empty case")
         ids.add(name)
-        if (case["adapter"] != profile["adapter"] or case["fixture"] != profile["fixture"]
-                or case["args"] not in profile["allowed_args"]):
-            raise ValueError("unapproved invocation")
+        authorize(case, profile)
         if case["source"] not in sources or not case["reason"].strip():
             raise ValueError("missing case justification")
         covered.add(case["source"])
-        calibrate(case["expect"])
     if covered != sources:
         raise ValueError("missing process coverage")
     return cases

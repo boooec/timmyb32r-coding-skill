@@ -1,4 +1,4 @@
-"""Bounded snapshots of one approved, small Git project.
+"""Bounded snapshots of one approved standalone Git project.
 
 The caller approves the root and excludes secrets before capture. All worktree
 entries, including ignored files, are inputs. Only the root .git is omitted.
@@ -10,47 +10,73 @@ import shutil
 import stat
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import project
 from .contracts import digest
 
-_MAX_FILES = 1000
-_MAX_BYTES = 10 * 1024 * 1024
 _DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW
 _SECRETS = {".env", ".ssh", ".aws", ".netrc", ".git-credentials", "id_rsa", "id_ed25519"}
 
 
 @dataclass(frozen=True)
+class _Limits:
+    files: int
+    mib: int
+    seconds: float
+
+    @property
+    def bytes(self):
+        return self.mib * 1024 * 1024
+
+
+_DEFAULT = _Limits(1000, 10, 1)
+# Admission checks the live tree and both copies within a single six-second hook.
+_PROJECT = _Limits(10000, 128, 1.5)
+
+
+def _limits(profile):
+    return _PROJECT if project.enabled(profile) else _DEFAULT
+
+
+def exceeds_default_size(files, size_bytes):
+    return files > _DEFAULT.files or size_bytes > _DEFAULT.bytes
+
+
+@dataclass(frozen=True)
 class _File:
-    content: bytes
+    sha256: str
     executable: bool
+    content: bytes | None = field(compare=False)
 
 
-def fingerprint(root: Path) -> str:
-    """Hash the worktree, HEAD and staged entries within a one-second budget."""
-    return _read_project(root)[0]
+def fingerprint(root: Path, *, profile=None) -> str:
+    """Hash the worktree, HEAD and staged entries within the profile's budget."""
+    return _read_project(root, _limits(profile))[0]
 
 
 def file_versions(root: Path):
     """Compare content without treating a change of Git index as a fix."""
-    _, tree = _read_project(root)
+    _, tree = _read_project(root, _DEFAULT)
     entries = _entries(tree)
     return digest(entries), {entry[0]: entry[1:] for entry in entries}
 
 
-def capture(root: Path, destination: Path) -> str:
+def capture(root: Path, destination: Path, *, profile=None) -> str:
     """Create a private copy outside the project, or discard it on failure."""
     source = root.resolve(strict=True)
     target = destination.parent.resolve(strict=True) / destination.name
     if target.is_relative_to(source) or any(parent.samefile(source) for parent in target.parents):
         raise ValueError("snapshot destination inside project")
 
-    expected, tree = _read_project(root)
+    limits = _limits(profile)
+    expected, tree = _read_project(root, limits, keep_contents=True)
     target.mkdir(mode=0o700)
     try:
         _write_tree(target, tree)
-        if _read_tree(target, time.monotonic() + 1) != tree or fingerprint(root) != expected:
+        saved = _read_tree(target, time.monotonic() + limits.seconds, limits)
+        if saved != tree or fingerprint(root, profile=profile) != expected:
             raise ValueError("snapshot changed during capture")
     except BaseException:
         shutil.rmtree(target)
@@ -59,26 +85,27 @@ def capture(root: Path, destination: Path) -> str:
 
 
 def copy_digest(path: Path) -> str:
-    return digest(_entries(_read_tree(path, time.monotonic() + 1)))
+    # Copies were already bounded on capture. A changed copy cannot match its stored digest.
+    return digest(_entries(_read_tree(path, time.monotonic() + _PROJECT.seconds, _PROJECT)))
 
 
 def changed_paths(before: Path, after: Path) -> list[str]:
     """Compare two captured worktrees, including both names of a rename."""
-    baseline = _read_tree(before, time.monotonic() + 1)
-    candidate = _read_tree(after, time.monotonic() + 1)
+    baseline = _read_tree(before, time.monotonic() + _PROJECT.seconds, _PROJECT)
+    candidate = _read_tree(after, time.monotonic() + _PROJECT.seconds, _PROJECT)
     paths = baseline.keys() | candidate.keys()
     return sorted(path for path in paths if path not in baseline or path not in candidate
                   or baseline[path] != candidate[path])
 
 
-def _read_project(root: Path):
-    deadline = time.monotonic() + 1
+def _read_project(root: Path, limits, *, keep_contents=False):
+    deadline = time.monotonic() + limits.seconds
     if root.is_symlink() or not stat.S_ISDIR((root / ".git").lstat().st_mode):
         raise ValueError("expected a standalone Git project")
     if (root / ".arc").exists() or root.resolve() == (Path.home() / "arcadia").resolve():
         raise ValueError("monorepo snapshots are unsupported")
-    head, index = _git_state(root, deadline)
-    tree = _read_tree(root, deadline, project=True)
+    head, index = _git_state(root, deadline, limits)
+    tree = _read_tree(root, deadline, limits, project=True, keep_contents=keep_contents)
     result = digest({"head": head, "index": index, "tree": _entries(tree)})
     _remaining(deadline)
     return result, tree
@@ -91,18 +118,18 @@ def _entries(tree):
         if file is None:
             entries.append([path, "directory"])
         else:
-            entries.append([path, "file", file.executable, hashlib.sha256(file.content).hexdigest()])
+            entries.append([path, "file", file.executable, file.sha256])
     return entries
 
 
 def _remaining(deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise ValueError("snapshot exceeded one second")
+        raise ValueError("snapshot time budget exceeded")
     return remaining
 
 
-def _git_state(root, deadline):
+def _git_state(root, deadline, limits):
     env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
 
     def git(*args, allow_missing=False):
@@ -110,7 +137,7 @@ def _git_state(root, deadline):
             result = subprocess.run(["git", "--no-optional-locks", *args], cwd=root, env=env,
                                     capture_output=True, timeout=_remaining(deadline))
         except subprocess.TimeoutExpired as cause:
-            raise ValueError("snapshot exceeded one second") from cause
+            raise ValueError("snapshot time budget exceeded") from cause
         if result.returncode == 1 and allow_missing:
             return None
         if result.returncode:
@@ -128,11 +155,11 @@ def _git_state(root, deadline):
     except FileNotFoundError:
         pass
     else:
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BYTES:
-            raise ValueError("unsupported Git index or index exceeds 10 MiB")
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limits.bytes:
+            raise ValueError(f"unsupported Git index or index exceeds {limits.mib} MiB")
     index = git("ls-files", "--stage", "--sparse", "-z")
-    if index.count(b"\0") > _MAX_FILES:
-        raise ValueError("Git index exceeds 1000 files")
+    if index.count(b"\0") > limits.files:
+        raise ValueError(f"Git index exceeds {limits.files} files")
     for entry in index.split(b"\0")[:-1]:
         metadata, path = entry.split(b"\t", 1)
         mode, _, stage = metadata.split()
@@ -148,7 +175,7 @@ def _check_name(path):
             raise ValueError("potential secret in project")
 
 
-def _read_tree(root, deadline, *, project=False):
+def _read_tree(root, deadline, limits, *, project=False, keep_contents=False):
     tree = {}
     files = 0
     size = 0
@@ -164,7 +191,7 @@ def _read_tree(root, deadline, *, project=False):
                     raise ValueError("nested Git repository")
                 path = prefix + entry.name
                 _check_name(path)
-                if len(tree) >= 2 * _MAX_FILES or prefix.count("/") >= 128:
+                if len(tree) >= 2 * limits.files or prefix.count("/") >= 128:
                     raise ValueError("too many worktree entries")
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
@@ -178,13 +205,14 @@ def _read_tree(root, deadline, *, project=False):
                 if not stat.S_ISREG(info.st_mode) or not info.st_mode & stat.S_IRUSR:
                     raise ValueError("unsupported or unreadable worktree entry")
                 files += 1
-                if files > _MAX_FILES:
-                    raise ValueError("worktree exceeds 1000 files")
-                if info.st_size > _MAX_BYTES - size:
-                    raise ValueError("worktree exceeds 10 MiB")
+                if files > limits.files:
+                    raise ValueError(f"worktree exceeds {limits.files} files")
+                if info.st_size > limits.bytes - size:
+                    raise ValueError(f"worktree exceeds {limits.mib} MiB")
                 content = _read_file(directory, entry.name, info)
                 size += len(content)
-                tree[path] = _File(content, bool(info.st_mode & stat.S_IXUSR))
+                tree[path] = _File(hashlib.sha256(content).hexdigest(), bool(info.st_mode & stat.S_IXUSR),
+                                   content if keep_contents else None)
 
     directory = os.open(root, _DIRECTORY)
     try:

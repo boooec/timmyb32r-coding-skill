@@ -146,6 +146,29 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "10 MiB"):
             snapshot.fingerprint(self.root)
 
+    def test_project_profile_keeps_large_worktrees_and_checks_the_same_copy(self):
+        profile = {"adapter": "project", "fixture": "project", "transport": "mcp"}
+        for number in range(1000):
+            (self.root / str(number)).touch()
+        with self.file.open("wb") as stream:
+            stream.truncate(10 * 1024 * 1024 + 1)
+        self.git("add", ".")
+        with self.assertRaisesRegex(ValueError, "1000"):
+            snapshot.fingerprint(self.root)
+        before = snapshot.fingerprint(self.root, profile=profile)
+        self.assertEqual(snapshot.capture(self.root, self.copy, profile=profile), before)
+        original = snapshot.copy_digest(self.copy)
+        self.assertEqual((self.copy / "app").stat().st_size, self.file.stat().st_size)
+        self.file.write_bytes(b"edited")
+        candidate = self.copy.with_name("candidate")
+        self.assertNotEqual(snapshot.capture(self.root, candidate, profile=profile), before)
+        self.assertEqual(snapshot.changed_paths(self.copy, candidate), ["app"])
+        self.assertEqual(snapshot.copy_digest(self.copy), original)
+        with self.file.open("wb") as stream:
+            stream.truncate(128 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(ValueError, "128 MiB"):
+            snapshot.fingerprint(self.root, profile=profile)
+
     def test_existing_or_internal_destination_is_untouched(self):
         for target in (self.root / "inside", self.file, self.root.parent):
             with self.subTest(target=target), self.assertRaises((ValueError, OSError)):
@@ -156,9 +179,9 @@ class SnapshotTests(unittest.TestCase):
     def test_external_edit_during_capture_discards_copy(self):
         fingerprint = snapshot.fingerprint
 
-        def edit_and_recheck(root):
+        def edit_and_recheck(root, *, profile):
             self.file.write_bytes(b"external")
-            return fingerprint(root)
+            return fingerprint(root, profile=profile)
 
         with patch.object(snapshot, "fingerprint", side_effect=edit_and_recheck):
             with self.assertRaisesRegex(ValueError, "changed"):

@@ -22,12 +22,14 @@ SKILL_PROTOCOL = (
 )
 
 
-def install(profiles: list[Path] | None):
+def install(profiles: list[Path] | None, *, live=False):
     home = Path.home()
     codex = Path(os.environ.get("CODEX_HOME", home / ".codex"))
     skills = home / ".agents" / "skills"
     local = home / ".local"
     scripts = local / "share" / "timmy-review"
+    if live:
+        scripts = scripts / "live"
     state = home / ".cache" / "timmy-review"
     command = local / "bin" / "timmy-gate"
     if not codex.is_absolute():
@@ -58,6 +60,9 @@ def install(profiles: list[Path] | None):
         for entry in entries:
             for handler in entry["hooks"]:
                 handler["command"] = handler["command"].replace("python3 ", shlex.quote(sys.executable) + " ", 1)
+                if live:
+                    handler["command"] = handler["command"].replace(
+                        "/timmy-review/review_hook.py", "/timmy-review/live/review_hook.py")
     contents[codex / "hooks.json"] = json.dumps(hooks, indent=2).encode()
     protocol = {skills / name: (ROOT / "skills" / name).read_bytes() for name in SKILL_PROTOCOL}
     if profiles:
@@ -104,10 +109,11 @@ def install(profiles: list[Path] | None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, action="append", help="add one approved project profile")
+    parser.add_argument("--live", action="store_true", help="use the same hook paths as the live installation")
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        install(args.profile)
+        install(args.profile, live=args.live)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

@@ -1,0 +1,525 @@
+"""Replay a small two-stage comparison without a network or an account."""
+
+from contextlib import contextmanager, ExitStack
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from . import artifacts, author, catalog, evidence, judge, quota, records, report, run, workflow
+
+
+def _send(operation):
+    def submit(reserve):
+        reserve()
+        return operation()
+
+    return submit
+
+
+def _receipt(status):
+    return {"result": {"status": status, "reason": "denied" if status == "BLOCKED" else ""},
+            "usage": {"author": evidence.usage(1, {"input_tokens": 25, "output_tokens": 6}, 4)},
+            "phases": [], "tester": [], "events": []}
+
+
+class RunTest(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.output = records.current(self.root)
+        self.task = dict(id="calendar", stages=2, suite="chain", family="holdout", language="python")
+        self.plan = dict(tasks=[self.task], arms={"timmy": {"name": "Timmy", "sha256": "a"},
+                                                  "vanilla": {"name": "Vanilla", "sha256": "b"}})
+        self.stack.enter_context(patch.object(quota, "read_limits", return_value=[{"usedPercent": 1}]))
+        self.budget = quota.Budget(None)
+        self.stack.enter_context(patch.object(self.budget, "rejected"))
+        self.inputs = []
+        self.sessions = []
+        self.grades = []
+
+        def prepare(task, number, project):
+            if number == 1:
+                project.mkdir()
+                (project / "api.py").write_text("initial")
+            return dict(prompt=f"Update {number}", profile={"stage": number})
+
+        @contextmanager
+        def conversation(local, frozen, home, project, arm, participant, profile):
+            self.sessions.append(arm)
+            session = Mock()
+
+            def submit(prompt, profile, *, before_send):
+                before_send()
+                number = profile["stage"]
+                self.inputs.append((arm, number, (project / "api.py").read_text()))
+                name = "timmy-code-style" if arm == "timmy" else arm
+                (project / "api.py").write_text(f"{name}-{number}")
+                status = "BLOCKED" if arm == "timmy" else "SUBMITTED"
+                return _receipt(status)
+
+            session.run.side_effect = submit
+            yield session
+
+        def grade(task, number, project, reference):
+            self.grades.append((number, (project / "api.py").read_text()))
+            return dict(passed=True, cases={"accept": True}, own=True, details={})
+
+        self.stack.enter_context(patch.object(catalog, "prepare", prepare))
+        self.stack.enter_context(patch.object(catalog, "image", return_value="offline"))
+        self.stack.enter_context(patch.object(author, "conversation", conversation))
+        self.grade = self.stack.enter_context(patch.object(catalog, "grade", side_effect=grade))
+        self.original_judge = judge.assess
+        self.judge = self.stack.enter_context(patch.object(judge, "assess", return_value={
+            "design": {"score": 3, "reason": "call", "evidence": "api.py"},
+            "usage": evidence.usage(1, {"input_tokens": 5, "output_tokens": 2}, 1),
+        }))
+        self.judge.side_effect = lambda *args, before_send: before_send() or self.judge.return_value
+
+    def chain(self, arm):
+        workflow.run_chain(self.output, self.plan, self.task, arm, None, self.budget)
+
+    def test_independent_chains_do_not_share_edits_and_a_blocked_gate_loses(self):
+        self.chain("timmy")
+        self.chain("vanilla")
+        rows = list(workflow.rows(self.output, self.plan))
+        self.assertEqual(self.inputs, [
+            ("timmy", 1, "initial"), ("vanilla", 1, "initial"), ("vanilla", 2, "vanilla-1")])
+        self.assertEqual(self.sessions, ["timmy", "vanilla"])
+        self.assertEqual([row["status"] for row in rows], ["blocked", "skipped", "passed", "passed"])
+        self.assertTrue(rows[0]["grade"]["passed"])
+        summary = report.build(self.output, self.plan, rows, {})
+        self.assertEqual(summary["ranking"], [["vanilla"], ["timmy"]])
+        self.assertEqual(self.judge.call_count, 3)
+        self.assertNotIn("timmy", self.judge.call_args_list[0].args[1])
+
+    def test_interrupted_shared_grade_replays_only_the_accepted_submission(self):
+        grade = self.grade.side_effect
+        self.grade.side_effect = catalog.Blocked("Docker stopped")
+        with self.assertRaises(catalog.Blocked):
+            self.chain("vanilla")
+        self.assertEqual(self.inputs, [("vanilla", 1, "initial")])
+        self.grade.side_effect = grade
+        self.chain("vanilla")
+        self.chain("vanilla")
+        self.assertEqual(self.inputs, [("vanilla", 1, "initial"), ("vanilla", 2, "vanilla-1")])
+        self.assertEqual(self.grades, [(1, "vanilla-1"), (2, "vanilla-2")])
+        self.assertEqual(self.judge.call_count, 2)
+
+    def test_driver_repairs_a_transient_checker_failure_using_the_sealed_candidate(self):
+        grade = self.grade.side_effect
+
+        def transient(*args):
+            if self.grade.call_count == 1:
+                raise catalog.Blocked("Docker stopped")
+            return grade(*args)
+
+        self.grade.side_effect = transient
+        run._run_chain(self.output, self.plan, self.task, "vanilla", None, self.budget)
+        self.assertEqual(self.inputs, [("vanilla", 1, "initial"), ("vanilla", 2, "vanilla-1")])
+        self.assertEqual(self.grade.call_count, 3)
+        self.assertEqual(self.judge.call_count, 2)
+        self.assertEqual([row["status"] for row in workflow.rows(self.output, self.plan)], ["passed", "passed"])
+
+    def test_unknown_model_response_is_never_charged_twice(self):
+        def lose_reply(*args, before_send):
+            before_send()
+            raise OSError("no response")
+
+        self.judge.side_effect = lose_reply
+        with self.assertRaises(OSError):
+            self.chain("vanilla")
+        with self.assertRaises(records.Interrupted):
+            self.chain("vanilla")
+        self.assertEqual(self.judge.call_count, 1)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertEqual(len(self.grades), 1)
+
+    def test_session_setup_failure_leaves_the_author_retryable(self):
+        open_session = author.conversation
+        with patch.object(author, "conversation", side_effect=author.SharedFailure("hooks/list")):
+            with self.assertRaises(author.SharedFailure):
+                self.chain("vanilla")
+        self.assertFalse(list(self.output.rglob("author.intent")))
+        with patch.object(author, "conversation", open_session):
+            self.chain("vanilla")
+        self.assertEqual(len(self.inputs), 2)
+        self.assertEqual(self.judge.call_count, 2)
+
+    def test_second_stage_setup_failure_does_not_consume_a_request(self):
+        session = author.Author("timmy", self.root / "private/review", None, evidence.Trace())
+        session.started = True
+        session.submit = Mock(side_effect=ValueError("hooks/list"))
+        with self.assertRaisesRegex(ValueError, "hooks/list"):
+            workflow._request(self.output, "author", [], self.budget,
+                              lambda reserve: session.run("task", {}, before_send=reserve))
+        self.assertFalse((self.output / "author.intent").exists())
+
+    def test_missing_judge_login_does_not_consume_a_request(self):
+        self.judge.side_effect = self.original_judge
+        local = Mock(binary="codex")
+        with patch.dict("os.environ", CODEX_HOME=str(self.root)), self.assertRaisesRegex(RuntimeError, "Sign in"):
+            workflow._judge(self.output, local, self.budget, "test", {}, {})
+        self.assertFalse((self.output / "judge.intent").exists())
+
+    def test_reservation_rechecks_available_quota_after_session_setup(self):
+        budget = quota.Budget(None, current_window=True)
+        submit = Mock()
+        with patch.object(quota, "read_limits", side_effect=[[{"usedPercent": 99}], [{"usedPercent": 100}]]), \
+                self.assertRaisesRegex(RuntimeError, "Прогресс сохранён"):
+            workflow._request(self.output, "author", [], budget, _send(submit), prepare=lambda: None)
+        submit.assert_not_called()
+        self.assertFalse((self.output / "author.intent").exists())
+
+    def test_prepared_worker_cannot_start_after_another_worker_hits_the_limit(self):
+        budget = quota.Budget(None, current_window=True)
+        submit = Mock()
+        with patch.object(quota, "read_limits", return_value=[{"usedPercent": 1}]), \
+                self.assertRaisesRegex(RuntimeError, "Прогресс сохранён"):
+            workflow._request(self.output, "author", [], budget, _send(submit), prepare=budget.rejected)
+        submit.assert_not_called()
+        self.assertFalse((self.output / "author.intent").exists())
+
+    def test_unknown_submission_stops_other_workers(self):
+        budget = quota.Budget(None, current_window=True)
+        with patch.object(quota, "read_limits", return_value=[{"usedPercent": 1}]):
+            with self.assertRaises(OSError):
+                workflow._request(self.output, "author", [], budget, _send(Mock(side_effect=OSError("lost"))))
+            with self.assertRaisesRegex(RuntimeError, "Прогресс сохранён"):
+                budget.wait()
+        self.assertTrue((self.output / "author.intent").is_file())
+
+    def test_interrupted_author_closes_admission_for_the_entire_run(self):
+        self.budget = quota.Budget(None, current_window=True)
+        interrupted = {**_receipt("BLOCKED"), "quota": "interrupted"}
+        with patch.object(quota, "read_limits", return_value=[{"usedPercent": 1}]), \
+                patch.object(author, "conversation") as conversation:
+            conversation.return_value.__enter__.return_value.run.side_effect = (
+                lambda *args, before_send: before_send() or interrupted)
+            with self.assertRaises(records.Interrupted):
+                self.chain("vanilla")
+            with self.assertRaisesRegex(RuntimeError, "Прогресс сохранён"):
+                self.chain("timmy")
+            self.assertEqual(conversation.call_count, 1)
+
+    def test_resume_checks_every_unresolved_submission_before_starting_any_worker(self):
+        for outcome in ("interrupted", "missing", "rejected"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                path = root / "runs/task/timmy/1/author.json"
+                records.reserve(path, ["request"])
+                if outcome != "missing":
+                    records.accept(path, ["request"], {"quota": outcome})
+                if outcome == "rejected":
+                    records.verify_submissions(root)
+                else:
+                    with self.assertRaises(records.Interrupted):
+                        records.verify_submissions(root)
+
+    def test_quota_refusal_is_retried_after_renewal_but_an_accepted_answer_is_not(self):
+        open_session = author.conversation
+        denied = {**_receipt("BLOCKED"), "quota": "rejected", "usage": {}}
+        calls = []
+
+        @contextmanager
+        def refuse_once(*args):
+            calls.append(args[4])
+            if len(calls) == 1:
+                yield Mock(run=lambda *args, before_send: before_send() or denied)
+            else:
+                with open_session(*args) as session:
+                    yield session
+
+        with patch.object(author, "conversation", refuse_once):
+            self.chain("vanilla")
+            self.chain("vanilla")
+        self.budget.rejected.assert_called_once()
+        self.assertEqual(calls, ["vanilla", "vanilla"])
+        self.assertEqual(len(self.inputs), 2)
+        self.assertEqual(len(self.grades), 2)
+        self.assertEqual(self.judge.call_count, 2)
+
+    def test_transferia_can_resume_after_a_saved_quota_refusal(self):
+        for role in ("author", "judge"):
+            with self.subTest(role=role), patch.object(quota, "read_limits", return_value=[{"usedPercent": 1}]):
+                calls = Mock(side_effect=[{"quota": "rejected"}, {"accepted": True}])
+                budget = quota.Budget(None, current_window=True)
+                with self.assertRaisesRegex(RuntimeError, "Прогресс сохранён"):
+                    workflow._request(self.output, role, [], budget, _send(calls))
+                self.assertEqual(calls.call_count, 1)
+                for _ in range(2):
+                    budget = quota.Budget(None, current_window=True)
+                    self.assertEqual(workflow._request(self.output, role, [], budget, _send(calls)), {"accepted": True})
+                self.assertEqual(calls.call_count, 2)
+
+    def test_partial_judge_reply_is_not_replayed_after_a_quota_error(self):
+        output = b'{"type":"item.completed","item":{"type":"agent_message","text":"{}"}}\n'
+        output += b'{"type":"error","message":"usage limit"}\n'
+        result = subprocess.CompletedProcess([], 1, output.decode(), "")
+        self.budget = quota.Budget(None, current_window=True)
+        local = Mock(binary="codex")
+        self.judge.side_effect = self.original_judge
+        with patch.object(judge.model.subprocess, "run", return_value=result) as invoke:
+            with self.assertRaises(RuntimeError):
+                workflow._judge(self.output, local, self.budget, "test", {}, {})
+            with self.assertRaises(records.Interrupted):
+                workflow._judge(self.output, local, quota.Budget(None, current_window=True), "test", {}, {})
+            invoke.assert_called_once()
+
+    def test_judge_quota_does_not_repeat_the_author_or_accepted_checks(self):
+        grade = self.judge.return_value
+        replies = Mock(side_effect=[RuntimeError("usage limit"), grade, grade])
+        self.judge.side_effect = lambda *args, before_send: before_send() or replies()
+        self.chain("vanilla")
+        self.chain("vanilla")
+        self.budget.rejected.assert_called_once()
+        self.assertEqual(len(self.inputs), 2)
+        self.assertEqual(len(self.grades), 2)
+        self.assertEqual(self.judge.call_count, 3)
+
+    def test_changed_profile_and_corrupt_snapshot_reject_resume_before_submission(self):
+        self.chain("vanilla")
+        arm = self.plan["arms"]["vanilla"]
+        arm["sha256"] = "changed"
+        with self.assertRaisesRegex(ValueError, "изменились"):
+            self.chain("vanilla")
+        arm["sha256"] = "b"
+        blob = next((self.output / "blobs").iterdir())
+        blob.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "Изменилась"):
+            self.chain("vanilla")
+        self.assertEqual(len(self.inputs), 2)
+
+    def test_entry_checks_before_author_and_publishes_only_a_complete_leaderboard(self):
+        checks = dict(summary="done", status="passed", artifacts={})
+        local = Mock(python="python")
+        self.stack.enter_context(patch.object(run, "_check_settings", return_value={"PYTHON": "python"}))
+        artifacts.write_json(self.output / "plan.json", self.plan)
+        with patch.object(run, "_checkout", return_value={"source": "a"}), \
+                patch.object(run, "_check", return_value=checks) as check, \
+                patch.object(run, "_plan", return_value=self.plan), \
+                patch.object(run, "_profiles", side_effect=ValueError("not trusted")):
+            with self.assertRaisesRegex(ValueError, "not trusted"):
+                run.evaluate(self.output, local)
+        self.assertFalse(self.inputs)
+        self.assertFalse((self.output / "complete.json").exists())
+        with patch.object(run, "_checkout", return_value={"source": "a"}), \
+                patch.object(run, "_check") as new_check, patch.object(run, "_plan", return_value=self.plan), \
+                patch.object(run, "_profiles", return_value=[]), patch.object(run.diagnostics, "run", return_value={}), \
+                patch.object(run.diagnostics, "pending", return_value={}), \
+                patch.object(run.quota, "Budget", return_value=self.budget), \
+                patch.object(run, "_reference", side_effect=catalog.Blocked("stand")) as ref:
+            self.assertEqual(run.evaluate(self.output, local), 2)
+            self.assertFalse(artifacts.read_json(self.output / "summary.json")["ranking"])
+            self.assertFalse(self.inputs)
+            ref.side_effect = None
+            ref.return_value = 2
+            self.assertEqual(run.evaluate(self.output, local), 0)
+        check.assert_called_once()
+        new_check.assert_not_called()
+        self.assertTrue((self.output / "complete.json").is_file())
+        self.assertNotEqual(records.current(self.root), self.output)
+
+    def test_incomplete_make_check_cannot_start_the_benchmark(self):
+        def skipped(*args, **kwargs):
+            kwargs["stdout"].write(b"Ran 20 tests\nOK (skipped=1)\n")
+            return Mock(returncode=0)
+
+        with patch.object(run.subprocess, "run", side_effect=skipped):
+            with self.assertRaisesRegex(RuntimeError, "Не все тесты"):
+                run._check(self.output, {}, {"PYTHON": "python"})
+
+
+class LocalTests(unittest.TestCase):
+    def test_concurrent_launch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as work, records.locked(Path(work)):
+            with self.assertRaisesRegex(RuntimeError, "Уже выполняется"):
+                with records.locked(Path(work)):
+                    self.fail("duplicate launch")
+
+    def test_only_new_prompts_from_observed_threads_are_kept(self):
+        with tempfile.TemporaryDirectory() as work:
+            home = Path(work)
+            path = home / ".codex/sessions/log.jsonl"
+            path.parent.mkdir(parents=True)
+            trace = evidence.Trace()
+            trace.times["child"] = [5, 6]
+            head = {"type": "session_meta", "payload": {"id": "child", "agent_role": "reviewer"}}
+            entries = [head, {"type": "response_item", "payload": {"type": "message",
+                       "role": "assistant", "content": ["answer"]}}]
+            path.write_text("".join(artifacts.canonical(item) + "\n" for item in entries))
+            self.assertEqual(trace.requests(home)["child"]["messages"], [])
+            with path.open("a") as stream:
+                stream.write(artifacts.canonical({"type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": ["review this change"]}}) + "\n")
+            self.assertEqual(trace.requests(home)["child"],
+                             {"role": "reviewer", "messages": [["review this change"]]})
+            self.assertEqual(trace.requests(home)["child"]["messages"], [])
+
+    def test_wait_for_renewal_of_both_windows(self):
+        clock = [30]
+        with patch.object(quota.time, "time", side_effect=lambda: clock[0]), \
+                patch.object(quota.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
+                patch.object(quota, "read_limits", side_effect=[
+                    [{"usedPercent": 100, "resetsAt": 90}, {"usedPercent": 100, "resetsAt": 110}],
+                    [{"usedPercent": 0}, {"usedPercent": 4}]]) as read:
+            budget = quota.Budget(None)
+            budget.wait()
+            budget.wait()
+        self.assertEqual(clock[0], 110)
+        self.assertEqual(read.call_count, 2)
+
+    def test_quota_process_start_failure_closes_admission_until_restart(self):
+        budget = quota.Budget(None, current_window=True)
+        reserve = Mock()
+        with patch.object(quota, "read_limits", side_effect=[OSError(24, "no descriptors"),
+                                                            [{"usedPercent": 1}]]) as read:
+            with self.assertRaises(OSError):
+                budget.wait(reserve=reserve)
+            with self.assertRaisesRegex(RuntimeError, "Прогресс сохранён"):
+                budget.wait(reserve=reserve)
+        read.assert_called_once()
+        reserve.assert_not_called()
+
+    def test_silent_quota_server_releases_waiting_workers(self):
+        from threading import Event
+
+        stopped = Event()
+        connection = Mock()
+        connection.process.kill.side_effect = stopped.set
+
+        def request(method, params):
+            if method == "account/rateLimits/read":
+                if stopped.wait(2):
+                    raise ValueError("closed")
+                self.fail("no deadline for the service request")
+
+        @contextmanager
+        def server(*args):
+            yield connection
+
+        connection.request.side_effect = request
+        with patch.object(quota.runtime, "server", server), patch.object(quota, "_QUERY_TIMEOUT", 0.05, create=True):
+            budget = quota.Budget(Mock(), current_window=True)
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    budget.wait()
+        self.assertEqual(connection.process.kill.call_count, 1)
+
+    def test_transferia_quota_stop_survives_the_window_reset(self):
+        for used in (100, 1):
+            clock = [100]
+            with self.subTest(used=used), patch.object(quota.time, "time", side_effect=lambda: clock[0]), \
+                    patch.object(quota, "read_limits", side_effect=[
+                        [{"usedPercent": used, "resetsAt": 110}], [{"usedPercent": 0}]]
+                    ) as read:
+                budget = quota.Budget(None, current_window=True)
+                if used == 1:
+                    budget.wait()
+                    budget.rejected()
+                with self.assertRaisesRegex(RuntimeError, "Прогресс сохранён"):
+                    budget.wait()
+                clock[0] = 300
+                with self.assertRaisesRegex(RuntimeError, "Прогресс сохранён"):
+                    budget.wait()
+                read.assert_called_once()
+
+    def test_transferia_does_not_wait_for_another_quota_window(self):
+        with patch.object(quota, "read_limits", return_value=[{"usedPercent": 100}]) as read, \
+                patch.object(quota.time, "sleep") as sleep:
+            budget = quota.Budget(None, current_window=True)
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "Прогресс сохранён"):
+                    budget.wait()
+        read.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_no_pass_on_a_partial_gate_receipt(self):
+        session = author.Author("timmy", None, None, None)
+        for field in ("candidate", "stop", "key", "reviewers"):
+            receipt = dict(status="PASS", candidate="abc", stop="accepted", key="abc", reviewers=list("abcd"))
+            receipt.pop(field)
+            session._verify(receipt, [{"status": "PASS"}])
+            self.assertEqual(receipt["status"], "BLOCKED")
+        receipt = dict(status="PASS", candidate="abc", stop="accepted", key="abc", reviewers=list("abcc"))
+        session._verify(receipt, [{"status": "PASS"}])
+        self.assertEqual(receipt["status"], "BLOCKED")
+
+    def test_child_roles_are_bound_to_the_actual_accepted_review_pair(self):
+        from integrations.codex.gate.session import digest
+
+        trace = evidence.Trace()
+        trace.parent = "parent"
+        threads = ("author", "arch", "author2", "arch2")
+        for n, thread in enumerate(threads):
+            trace.roles[thread] = "other"
+            trace._tokens(thread, {"total": {"inputTokens": n, "outputTokens": 1}})
+        receipts = trace.costs(100, reviewers=[digest(name) for name in threads])
+        self.assertEqual(receipts["reviewer"]["input_tokens"], 2)
+        self.assertEqual(receipts["architect"]["input_tokens"], 4)
+        self.assertEqual(receipts["reviewer"]["output_tokens"], 2)
+
+    def test_lost_connection_during_turn_is_not_a_participant_failure(self):
+        trace = evidence.Trace()
+
+        def submit(prompt):
+            trace(dict(method="turn/started", params={"threadId": "parent", "turn": {"id": "turn"}}))
+            raise ValueError("connection closed")
+
+        session = author.Author("vanilla", Path.cwd() / "scratch/review", submit, trace)
+        with self.assertRaisesRegex(ValueError, "connection closed"):
+            session.run("task", {})
+
+    def test_lost_stop_confirmation_is_not_a_participant_failure(self):
+        trace = evidence.Trace()
+
+        def submit(prompt):
+            event = {"threadId": "parent", "turn": {"id": "turn", "status": "completed"}}
+            trace(dict(method="turn/started", params=event))
+            trace(dict(method="turn/completed", params=event))
+            raise ValueError("lost confirmation")
+
+        session = author.Author("timmy", Path.cwd() / "scratch/review", submit, trace)
+        with self.assertRaisesRegex(ValueError, "lost confirmation"):
+            session.run("task", {})
+
+    def test_incomplete_turns_are_not_participant_failures(self):
+        for outcome in ({"status": "interrupted"}, {"status": "failed", "error": {
+                "message": "request failed", "codexErrorInfo": "rateLimitExceeded"}}):
+            with self.subTest(outcome=outcome):
+                trace = evidence.Trace()
+                trace.parent = "parent"
+
+                def submit(prompt):
+                    trace(dict(method="turn/completed", params={
+                        "threadId": "parent", "turn": {"id": "turn", **outcome}}))
+                    return {"status": "BLOCKED"}
+
+                session = author.Author("vanilla", Path.cwd() / "scratch/review", submit, trace)
+                self.assertEqual(session.run("task", {})["quota"], "interrupted")
+
+    def test_usage_is_delta_per_thread_and_per_stage(self):
+        trace = evidence.Trace()
+        trace.parent = "parent"
+        for stage, total in enumerate((16, 33), 1):
+            trace.reset()
+            trace(dict(method="thread/tokenUsage/updated", params={
+                "threadId": "parent", "tokenUsage": {"total": {"inputTokens": total, "outputTokens": stage}},
+            }))
+            self.assertEqual(trace.costs(1)["author"]["input_tokens"], 16 if stage == 1 else 17)
+            self.assertEqual(trace.costs(1)["author"]["output_tokens"], 1)
+
+    def test_quality_gate_reports_actual_change_between_two_verified_trees(self):
+        trace = evidence.Trace()
+        observed = {"baseline_key": "original", "inputs": {"candidate": "patched"}, "attempt": 2,
+                    "baseline_results": [{"id": "total", "status": "FAIL"}],
+                    "results": [{"id": "total", "status": "PASS"}]}
+        trace.checks.extend([observed, observed])
+        before, after = trace.phases()
+        self.assertEqual((before["snapshot"], after["snapshot"]), ("original", "patched"))
+        self.assertEqual(before["cases"], {"total": False})
+        self.assertEqual(after["cases"], {"total": True})
+        self.assertEqual(before["signals"], ["total"])
+        self.assertFalse(after["signals"])

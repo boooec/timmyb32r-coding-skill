@@ -83,7 +83,7 @@ def environment_hash(profile):
     package = Path(__file__).resolve().parent
     modules = [*package.glob("*.py"), package.parent / "timmy_gate.py", package.parent / "review_hook.py"]
     if profile.get("transport") == "mcp":
-        modules.append(package.parent / "gate_mcp.py")
+        modules.extend([package.parent / "gate_mcp.py", package.parent / "timmy_tester.toml"])
     versions = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in modules}
     return digest([profile, versions, sys.version, yaml_version])
 
@@ -133,8 +133,9 @@ def baseline_identity(row):
     if not isinstance(evidence, dict):
         return status
     if row["id"] == "tests":
-        return status, tuple(evidence.get(key) for key in ("discovered", "passed", "failures", "skipped", "errors"))
+        return status, tuple(evidence.get(key) for key in ("discovered", "passed", "failures", "skipped", "errors",
+                                                             "missing_declarations"))
     if row["id"] == "build" or status == "PASS":
         return status
     observed = evidence.get("observed", {})
-    return status, observed.get("exit"), observed.get("stdout_sha256")
+    return status, observed.get("exit"), observed.get("stdout_sha256"), evidence.get("missing_symbols")

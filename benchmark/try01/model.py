@@ -252,8 +252,8 @@ def codex_only_error(action):
     return None
 
 
-def codex_call(prompt, schema, timeout=180):
-    cli = shutil.which("codex")
+def codex_call(prompt, schema, timeout=180, *, binary=None, model=None, effort=None, before_send=None):
+    cli = binary or shutil.which("codex")
     if not cli:
         raise RuntimeError("Install Codex CLI first")
     original = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
@@ -281,9 +281,9 @@ def codex_call(prompt, schema, timeout=180):
             "-s",
             "read-only",
             "-m",
-            MODEL,
+            model or MODEL,
             "-c",
-            f'model_reasoning_effort="{EFFORT}"',
+            f'model_reasoning_effort="{effort or EFFORT}"',
             "-c",
             "project_doc_max_bytes=0",
             "-c",
@@ -295,6 +295,8 @@ def codex_call(prompt, schema, timeout=180):
             args.extend(["--disable", feature])
         env = parent_env()
         env.update(HOME=str(home), CODEX_HOME=str(codex_home), TMPDIR=folder)
+        if before_send is not None:
+            before_send()
         start = time.monotonic()
         result = subprocess.run(
             [*args, "-"],
@@ -309,6 +311,8 @@ def codex_call(prompt, schema, timeout=180):
         # Codex frames JSON events with LF. Unicode separators can occur inside JSON strings.
         events = [json.loads(line) for line in result.stdout.split("\n") if line]
         if result.returncode or not events or events[-1]["type"] != "turn.completed":
+            if any(event["type"].startswith("item.") for event in events):
+                raise RuntimeError("Codex response ended after work began, without a confirmed result")
             failures = [e.get("message", "") for e in events if e["type"] == "error"]
             raise RuntimeError(str(failures[-1:])[:200] or "Codex failed")
         items = [e["item"] for e in events if e["type"] == "item.completed"]
@@ -361,7 +365,7 @@ def sample(path, prompt, schema, timeout=180, *, allow_invalid=False):
     try:
         # JSON permits escaped lone surrogates, but our UTF-8 receipts do not.
         json.dumps(record, ensure_ascii=False).encode("utf-8")
-    except UnicodeEncodeError as error:
+    except UnicodeEncodeError:
         if not allow_invalid:
             raise
         record = {"prompt_sha256": digest(prompt), "usage": record["usage"],

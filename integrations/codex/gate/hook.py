@@ -166,7 +166,8 @@ class Hook:
         return contracts.environment_hash(profile)
 
     def _current_tree(self, store, state):
-        candidate = snapshot.fingerprint(Path(state["root"]))
+        profile = _profile(self.directory, state["root"])
+        candidate = snapshot.fingerprint(Path(state["root"]), profile=profile)
         profile = _profile(self.directory, state["root"])
         if (not profile or profile["root"] != state["root"] or contracts.environment_hash(profile) != state["environment"]
                 or store.read(state["run"])["revision"] != state["revision"]):
@@ -190,7 +191,7 @@ class Hook:
         if not state["baseline"]:
             if action != "begin":
                 raise ValueError("Сначала выполни begin.")
-            state = store.bind_baseline(turn.run, state["revision"], snapshot.fingerprint(Path(turn.root)))
+            state = store.bind_baseline(turn.run, state["revision"], self._current_tree(store, state))
         turn.mcp_call = {"id": call, "parent": parent, "action": action,
                          "arguments": contracts.digest(args), "revision": state["revision"]}
 
@@ -221,7 +222,7 @@ class Hook:
         if turn.prompt_hash and (turn.busy() or not state.get("frozen")):
             raise ValueError("Дождись завершения freeze до редактирования.")
         if not state["baseline"]:
-            baseline = snapshot.fingerprint(Path(turn.root))
+            baseline = self._current_tree(store, state)
             store.bind_baseline(turn.run, state["revision"], baseline)
 
     def finish_write(self, turn, tool, result, *, failed=False):

@@ -1,4 +1,4 @@
-"""Private stdio MCP endpoint for the report pilot. No shell or caller-selected paths."""
+"""Private stdio MCP endpoint for approved projects."""
 
 import os
 import sqlite3
@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import timmy_gate
-from gate import cases, isolated_tester, snapshot
+from gate import cases, isolated_tester, project, snapshot
 from gate.contracts import canonical, decode, digest, environment_hash
 from gate.store import Conflict, Store
 from gate.persistence import claim_mcp_call
@@ -29,6 +29,13 @@ TOOL = {
 }
 
 
+def _process_requirements(requirements):
+    """The tester owns the public observations. The gate retains test names and inspections."""
+    public = ("source", "kind", "when", "expect", "bugfix", "failure")
+    return [{name: item[name] for name in public if name in item}
+            for item in requirements if item.get("proof") == "process" and item["stage"] == "now"]
+
+
 def _begin(directory, root, profile, state, data):
     if not {"request", "requirements"} <= data.keys() or data.keys() - {"request", "requirements", "continue_from"}:
         raise ValueError("Expected the original request and requirements")
@@ -41,6 +48,8 @@ def _begin(directory, root, profile, state, data):
     state = store.read(run)
     if state.get("packet_hash"):
         return result
+    if state.get("tester_quota_exhausted"):
+        raise ValueError("Tester quota exhausted for this run")
     inputs = {
         "assignment": state["ticket"],
         "prompt": request,
@@ -50,16 +59,36 @@ def _begin(directory, root, profile, state, data):
         "allowed_args": profile["allowed_args"],
         "public_interface": profile["public_interface"],
     }
-    packet = isolated_tester.generate(inputs)
-    if packet.get("questions") or packet.get("gaps"):
-        return {"status": "BLOCKED", "reason": "Тестировщик запросил уточнение",
-                "questions": packet.get("questions", []), "gaps": packet.get("gaps", [])}
-    cases.validate(packet, state["ticket"], state["requirements"], profile)
-    if snapshot.fingerprint(root) != state["start_tree"]:
-        raise Conflict("Project changed during independent testing")
-    from gate.client import require_client
-    require_client(directory, state["session"], root, required=profile.get("managed", False))
-    store.update(run, state["revision"], {"packet_hash": digest(packet), "tester_packet": packet})
+    record = None
+    if project.enabled(profile):
+        inputs.update(language=profile["language"], entry=profile["entry"], max_client_bytes=project.MAX_CLIENT_BYTES,
+                      requirements=_process_requirements(state["requirements"]))
+        record = {"status": "BLOCKED", "packet_hash": None}
+    try:
+        packet = isolated_tester.generate(inputs, record=record) if record is not None else isolated_tester.generate(inputs)
+        packet_hash = digest(packet)
+        if record is not None:
+            record["packet_hash"] = packet_hash
+        if packet.get("questions") or packet.get("gaps"):
+            return {"status": "BLOCKED", "reason": "Тестировщик запросил уточнение",
+                    "questions": packet.get("questions", []), "gaps": packet.get("gaps", [])}
+        cases.validate(packet, state["ticket"], state["requirements"], profile)
+        if snapshot.fingerprint(root, profile=profile) != state["start_tree"]:
+            raise Conflict("Project changed during independent testing")
+        from gate.client import require_client
+        require_client(directory, state["session"], root, required=profile.get("managed", False))
+        if record is not None:
+            record["status"] = "PASS"
+    except Conflict:
+        if record is not None:
+            record["status"] = "STALE"
+        raise
+    finally:
+        if record is not None:
+            store.record_tester(run, record)
+            if record.get("quota_exhausted"):
+                store.update(run, state["revision"], {"tester_quota_exhausted": True})
+    store.update(run, state["revision"], {"packet_hash": packet_hash, "tester_packet": packet})
     return result
 
 

@@ -1,10 +1,12 @@
 """Validate the effective hook set reported by the running Codex client."""
+from contextlib import contextmanager
 import hashlib
 import os
 import re
 import subprocess
 import threading
 import time
+import tempfile
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -118,11 +120,13 @@ class _Turn:
 class Client:
     """One reader for the app-server stream, with a pinned hook set for all threads."""
 
-    def __init__(self, process):
+    def __init__(self, process, *, observe=None):
         self.process = process
+        self.observe = observe
         self.sequence = 0
         self.requests = 0
         self.pending = deque()
+        self.tool = None
         self.handlers = {}
         self.active_hooks = {}
         self.markers = set()
@@ -141,10 +145,16 @@ class Client:
         self.process.stdin.flush()
 
     def _read(self):
-        line = self.process.stdout.readline()
-        if not line:
-            raise ValueError("Разрыв соединения с Codex до подтверждения")
-        message = decode(line)
+        while True:
+            line = self.process.stdout.readline()
+            if not line:
+                raise ValueError("Разрыв соединения с Codex до подтверждения")
+            message = decode(line)
+            if self.observe is not None:
+                self.observe(message)
+            if self.tool is None or message.get("method") != "item/tool/call" or "id" not in message:
+                break
+            self.send({"id": message["id"], "result": self.tool(message["params"])})
         if ("error" in message or message.get("method") == "error"
                 or ("method" in message and "id" in message)):
             raise ValueError("Клиент отклонил запрос или требует отдельного подтверждения")
@@ -163,14 +173,26 @@ class Client:
             else:
                 raise ValueError("Нарушен порядок ответов Codex")
 
-    def start(self, root):
+    def start(self, root, *, permissions=None, tool=None):
         self.request("initialize", {"clientInfo": {"name": "timmy_gate", "version": "1"},
                                     "capabilities": {"experimentalApi": True}})
         self.send({"method": "initialized"})
-        reply = self.request("thread/start", dict(cwd=str(root), sandbox="workspace-write",
-                                                   approvalPolicy="never", ephemeral=False))
+        request = dict(cwd=str(root), approvalPolicy="never", ephemeral=False)
+        if tool is not None:
+            request["dynamicTools"] = [tool.spec]
+            self.tool = tool
+        if permissions:
+            request.update(permissions=permissions, runtimeWorkspaceRoots=[str(root)])
+        else:
+            request["sandbox"] = "workspace-write"
+        reply = self.request("thread/start", request)
         if reply["cwd"] != str(root) or reply["sandbox"]["type"] != "workspaceWrite":
             raise ValueError("Не подтверждена рабочая область Codex")
+        if permissions and ((reply.get("activePermissionProfile") or {}).get("id") != permissions
+                            or reply.get("runtimeWorkspaceRoots") != [str(root)]
+                            or reply["sandbox"].get("networkAccess") is not False
+                            or reply["sandbox"].get("excludeSlashTmp") is not True):
+            raise ValueError("Не подтверждена изоляция проекта Codex")
         return _identifier(reply["thread"]["id"]), _identifier(reply["thread"]["sessionId"])
 
     def bind(self, directory, session, thread, root, config):
@@ -456,74 +478,135 @@ def _gate_refusal(directory, session, marker_error):
 
 
 def run_session(directory, root, binary, prompt, *, answer=None):
-    """Check the effective configuration before and after the same thread."""
+    """Run a single request, including approved clarifications."""
+    with checked_session(directory, root, binary) as submit:
+        return submit(prompt, answer=answer)
+
+
+@contextmanager
+def checked_session(directory, root, binary, *, env=None, permissions=None, observe=None):
+    """One project and one conversation. Every request must earn its own receipt."""
     from .hook import _profile
-    from .store import Store
-    from .persistence import receipt, review_status
     from .session import digest as session_key
 
-    if not Path(binary).is_absolute() or not prompt.strip():
-        raise ValueError("Укажи абсолютный путь к Codex и задачу")
+    if not Path(binary).is_absolute():
+        raise ValueError("Укажи абсолютный путь к Codex")
     config = decode((directory / "installation.json").read_bytes())
     verify_files(config)
     profile = _profile(directory, root)
-    if not profile:
+    if not profile or not profile["required_tests"]:
         raise ValueError("Не подключённый проект")
     root = Path(profile["root"])
-    if not profile["required_tests"]:
-        raise ValueError("Не подключённый проект")
-    process = subprocess.Popen([binary, "app-server", "--stdio"], cwd=root,
+    process = subprocess.Popen([binary, "app-server", "--stdio"], cwd=root, env=env,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    timeout = threading.Timer(1800, process.kill)
-    timeout.start()
     try:
-        client = Client(process)
-        thread, session_id = client.start(root)
+        client = Client(process, observe=observe)
+        thread, session_id = client.start(root, permissions=permissions)
         session = session_key(session_id)
         hooks = client.bind(directory, session, thread, root, config)
         path = binding(directory, session)
-        with path.open("xb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(canonical(dict(root=str(root), hooks=hooks, installation=digest(config),
-                                        expires=time.time() + 1800)))
-        try:
-            messages = []
-            previous = None
-            while True:
-                try:
-                    messages.extend(client.run(thread, prompt, continue_from=previous))
-                except _MissingParentStopMarker as error:
-                    info = _gate_refusal(directory, session, error)
-                else:
-                    info = review_status(directory, session)
-                if info["scope"] != "gate":
-                    raise ValueError("Нет привязки к гейту")
-                if info["closed"] or info.get("parent_confirmed") is not True:
-                    return dict(status="BLOCKED", reason=info["reason"] or "Клиент не подтвердил Stop",
-                                messages=messages, run=info["run"])
-                state = Store(directory, create=False).read(info["run"])
-                if not state["pause_confirmed"]:
-                    break
-                question = state["pause"]["question"]
-                if answer is None:
-                    return dict(status="PAUSED", question=question, messages=messages, run=info["run"])
-                previous = info["run"]
-                prompt = answer(question)
-                if not prompt.strip() or len(prompt.encode()) > 65536:
-                    raise ValueError("Нужен ответ пользователя")
-            if info["stage"] == "question":
-                return dict(status="ANSWER", messages=messages)
-            if info.get("read_only_review"):
-                return dict(status="REVIEWED", messages=messages)
-            result = receipt(directory, root, info["run"])
-            return dict(result, messages=messages, run=info["run"])
-        finally:
-            path.unlink(missing_ok=True)
+
+        previous = None
+
+        def submit(prompt, *, answer=None, next_profile=None, before_send=None):
+            nonlocal config, previous
+            if not prompt.strip():
+                raise ValueError("Укажи задачу")
+            verify_files(config)
+            if client._check_hooks() != hooks:
+                raise ValueError("Изменились хуки текущего сеанса")
+            if next_profile is not None:
+                config = _next_stage(directory, root, config, previous, next_profile)
+            with path.open("xb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(canonical(dict(root=str(root), hooks=hooks, installation=digest(config),
+                                            expires=time.time() + 1800)))
+            timeout = threading.Timer(1800, process.kill)
+            timeout.start()
+            try:
+                if before_send is not None:
+                    before_send()
+                previous = _submit(client, directory, root, session, prompt, answer)
+                return previous
+            finally:
+                timeout.cancel()
+                path.unlink(missing_ok=True)
+
+        yield submit
     finally:
-        timeout.cancel()
         process.terminate()
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+
+
+def _next_stage(directory, root, config, previous, profile):
+    """Only the external driver may advance the public contract between completed turns."""
+    from .persistence import receipt
+    from .project import enabled, validate_profile
+
+    if not previous or previous["status"] != "PASS":
+        raise ValueError("Предыдущий этап не подтверждён")
+    confirmed = receipt(directory, root, previous["run"])
+    if confirmed["status"] != "PASS" or confirmed["candidate"] != previous["candidate"]:
+        raise ValueError("Изменился результат предыдущего этапа")
+    path = directory / "profile.json"
+    old, = decode(path.read_bytes())
+    new = {**profile, "root": str(root), "managed": True, "transport": "mcp"}
+    validate_profile(new)
+    if (not enabled(old) or old["root"] != str(root) or old["image"] != new["image"]
+            or old["language"] != new["language"]
+            or not set(old["required_tests"]) < set(new["required_tests"])):
+        raise ValueError("Изменился проект или потеряны обязательные тесты")
+    content = canonical([new])
+    updated = {**config, "files": {**config["files"], str(path): hashlib.sha256(content).hexdigest()}}
+    # A crash between replacements is detectable by verify_files before any approval.
+    with tempfile.TemporaryDirectory(dir=directory) as work:
+        registry = Path(work) / path.name
+        installation = Path(work) / "installation.json"
+        registry.write_bytes(content)
+        installation.write_bytes(canonical(updated))
+        registry.chmod(0o600)
+        installation.chmod(0o600)
+        registry.replace(path)
+        installation.replace(directory / installation.name)
+    verify_files(updated)
+    return updated
+
+
+def _submit(client, directory, root, session, prompt, answer):
+    from .store import Store
+    from .persistence import receipt, review_status
+
+    messages = []
+    previous = None
+    while True:
+        try:
+            messages.extend(client.run(client.thread, prompt, continue_from=previous))
+        except _MissingParentStopMarker as error:
+            info = _gate_refusal(directory, session, error)
+        else:
+            info = review_status(directory, session)
+        if info["scope"] != "gate":
+            raise ValueError("Нет привязки к гейту")
+        if info["closed"] or info.get("parent_confirmed") is not True:
+            return dict(status="BLOCKED", reason=info["reason"] or "Клиент не подтвердил Stop",
+                        messages=messages, run=info["run"])
+        state = Store(directory, create=False).read(info["run"])
+        if not state["pause_confirmed"]:
+            break
+        question = state["pause"]["question"]
+        if answer is None:
+            return dict(status="PAUSED", question=question, messages=messages, run=info["run"])
+        previous = info["run"]
+        prompt = answer(question)
+        if not prompt.strip() or len(prompt.encode()) > 65536:
+            raise ValueError("Нужен ответ пользователя")
+    if info["stage"] == "question":
+        return dict(status="ANSWER", messages=messages)
+    if info.get("read_only_review"):
+        return dict(status="REVIEWED", messages=messages)
+    result = receipt(directory, root, info["run"])
+    return dict(result, messages=messages, run=info["run"])

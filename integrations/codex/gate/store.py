@@ -140,6 +140,34 @@ class Store:
         with self._transaction() as db:
             return self._read(db, run)
 
+    def record_tester(self, run, attempt):
+        """Append one public tester exchange privately, even if the run has since expired."""
+        if not re.fullmatch(r"[a-f0-9]{32}", run):
+            raise StoreError("Invalid run identifier")
+        directory = self.database.parent / "tester"
+        path = directory / f"{run}.json"
+        # The store's write lock also serializes retries after a lost response.
+        with self._transaction(write=True):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            self._check_private(directory, stat.S_ISDIR, 0o700)
+            try:
+                self._check_private(path, stat.S_ISREG, 0o600)
+            except FileNotFoundError:
+                history = {"run": run, "attempts": []}
+            else:
+                history = decode(path.read_bytes())
+                if history["run"] != run or not isinstance(history["attempts"], list):
+                    raise StoreError("Invalid tester history")
+            history["attempts"].append(attempt)
+            pending = directory / f".{run}-{secrets.token_hex(16)}"
+            descriptor = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(canonical(history))
+                os.replace(pending, path)
+            finally:
+                pending.unlink(missing_ok=True)
+
     @contextmanager
     def prepare(self, key, *, wait_seconds=SESSION_WAIT_SECONDS):
         """Stage a single event. Only commit() makes its changes visible.

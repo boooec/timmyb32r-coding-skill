@@ -1,0 +1,398 @@
+"""Independent callers of a library. Only the pinned, offline image executes client code."""
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import patch
+
+from gate import cases, python_cli, runner
+from gate.contracts import canonical
+from timmy_gate import permanent_cases
+
+GO_IMAGE = os.environ.get("TIMMY_GATE_GO_IMAGE")
+PYTHON_IMAGE = os.environ.get("TIMMY_GATE_PYTHON_IMAGE")
+PROFILE = dict(adapter="project", fixture="project", transport="mcp", allowed_args=[],
+               language="python", entry="route/price.py", image="sha256:" + "a" * 64,
+               public_interface="route.price.total(value: int) -> int",
+               required_tests=["test_total.Price.test_tax"])
+
+
+def client(source, expected=9):
+    return dict(case="tax", source="request#1", adapter="project", fixture="project",
+                args=[source], reason="Calculate the total for a second amount.",
+                expect={"exit": 0, "stdout": {"op": "json", "value": expected}})
+
+
+PYTHON_CLIENT = client("from route.price import total\nprint(total(7))\n")
+GO_CLIENT = client("""package main
+import (
+    "fmt"
+    "example.org/rates/pkg/price"
+)
+func main() {
+    fmt.Print(price.Total(7))
+}
+""")
+
+
+class ProjectCases(unittest.TestCase):
+    def validate(self, case, profile=PROFILE):
+        packet = dict(cases=[case], assignment="ticket", gaps=[], questions=[])
+        requirements = [dict(source="request#1", proof="process")]
+        return cases.validate(packet, "ticket", requirements, profile)
+
+    def test_only_one_bounded_client_for_the_public_entry(self):
+        self.assertEqual(self.validate(PYTHON_CLIENT), [PYTHON_CLIENT])
+        for args in ([], "", [None], ["  "], ["print(9)"], ["import unrelated\nprint(9)"],
+                     ["import route.price\n\0"], ["import route.price\n" + "#" * 4096],
+                     [PYTHON_CLIENT["args"][0], "extra"]):
+            with self.subTest(args=str(args)[:40]), self.assertRaises(ValueError):
+                self.validate(dict(PYTHON_CLIENT, args=args))
+        for invalid in (dict(fixture="ids"), dict(transport="cli"), dict(allowed_args=[["anything"]]),
+                        dict(entry="../route/price.py"), dict(public_interface=""),
+                        dict(required_tests=["x", "x"])):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.validate(PYTHON_CLIENT, dict(PROFILE, **invalid))
+        with self.assertRaises(ValueError):
+            self.validate(dict(PYTHON_CLIENT, expect={"exit": 125, "stdout": {"op": "empty"}}))
+
+    def test_project_source_cannot_extend_the_report_allowlist(self):
+        profile = dict(PROFILE, adapter="report", fixture="ids", allowed_args=[["export"]])
+        with self.assertRaises(ValueError):
+            self.validate(dict(PYTHON_CLIENT, adapter="report", fixture="ids"), profile)
+
+    def test_python_script_client_must_call_the_approved_entry(self):
+        profile = dict(PROFILE, entry="main.py")
+        command = """import subprocess, sys
+result = subprocess.run([sys.executable, "-B", "main.py", "7"], capture_output=True, check=True)
+print(result.stdout.decode().strip())
+"""
+        self.assertEqual(self.validate(client(command), profile), [client(command)])
+        with self.assertRaises(ValueError):
+            self.validate(client(command.replace("main.py", "other.py")), profile)
+
+    def test_previous_clients_are_revalidated_and_cannot_be_substituted(self):
+        with tempfile.TemporaryDirectory() as work:
+            before, after = Path(work) / "before", Path(work) / "after"
+            for tree in (before, after):
+                tree.mkdir()
+                (tree / "timmy_regressions.json").write_bytes(canonical([PYTHON_CLIENT]))
+            self.assertEqual(permanent_cases(before, after, [], PROFILE),
+                             [dict(PYTHON_CLIENT, case="previous-0")])
+            changed = dict(PYTHON_CLIENT, args=["print(9)"])
+            (after / "timmy_regressions.json").write_bytes(canonical([changed]))
+            with self.assertRaises(ValueError):
+                permanent_cases(before, after, [], PROFILE)
+            (before / "timmy_regressions.json").write_bytes(canonical([changed]))
+            with self.assertRaises(ValueError):
+                permanent_cases(before, after, [], PROFILE)
+
+    def test_invalid_source_stops_before_starting_any_process(self):
+        with tempfile.TemporaryDirectory() as work, patch("gate.runner._Sandbox") as sandbox:
+            results = runner.run(Path(work), PROFILE, [dict(PYTHON_CLIENT, args=["print(9)"])])
+            self.assertEqual([row["status"] for row in results], ["BLOCKED"] * 3)
+            sandbox.assert_not_called()
+
+    def test_only_large_go_projects_get_a_larger_build_budget(self):
+        profile = dict(PROFILE, language="go", entry=".", required_tests=["example.org/rates:TestTotal"])
+        for size, memory, scratch, timeout in ((1, "1g", "512m", 45), (10 * 1024 * 1024 + 1, "3g", "2g", 180)):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as work, \
+                    patch("gate.runner._control", return_value="exited 0 false ") as docker, \
+                    patch("gate.runner._capture", return_value=CompletedProcess([], 0, b"", b"")) as capture:
+                root = Path(work)
+                with (root / "data").open("wb") as stream:
+                    stream.truncate(size)
+                runner.run(root, profile, [])
+                options = docker.call_args_list[0].args
+                self.assertIn(f"--memory={memory}", options)
+                self.assertIn(f"--memory-swap={memory}", options)
+                self.assertIn(f"--tmpfs=/scratch:rw,exec,nosuid,nodev,size={scratch}", options)
+                self.assertIn("--network=none", options)
+                self.assertIn("--read-only", options)
+                self.assertEqual(capture.call_args.kwargs["timeout_seconds"], timeout)
+
+    def test_client_volumes_are_removed_before_the_next_case(self):
+        started = set()
+        removed = set()
+        staged = []
+
+        def control(action, *args):
+            if action == "create":
+                started.add(args[args.index("--name") + 1])
+            elif action == "cp" and args[-1].endswith(":/client/main.py"):
+                if staged:
+                    self.assertIn(staged[-1], removed)
+                staged.append(args[-1].partition(":")[0])
+            elif action == "rm":
+                removed.add(args[-1])
+            elif action == "inspect":
+                return "exited 0 false "
+
+        output = CompletedProcess([], 0, b"9\n", b"")
+        with tempfile.TemporaryDirectory() as work, patch("gate.runner._control", side_effect=control), \
+                patch("gate.runner._capture", return_value=output):
+            runner.run(Path(work), PROFILE, [PYTHON_CLIENT, dict(PYTHON_CLIENT, case="second")])
+        self.assertEqual(len(staged), 2)
+        self.assertEqual(started, removed)
+
+    def test_subtest_evidence_requires_the_complete_parent_and_outcomes(self):
+        name, = PROFILE["required_tests"]
+        report = dict(passed=[name], started=[name], failed=[], errors=0, skips=0, count=1,
+                      subtests={name: ["pass", "pass"]})
+        events = [{"start": name}, {"subpass": name}, {"subpass": name}]
+
+        def parse(rows):
+            return python_cli.test_report(b"\n".join(map(canonical, rows)), [name])
+
+        status, evidence = parse([*events, report])
+        self.assertEqual(status, "PASS")
+        self.assertEqual(evidence["discovered"], [name])
+        for rows in (events, [*events[1:], report], [*events[:-1], report],
+                     [*events, dict(report, subtests=True)], [*events, dict(report, count=2)],
+                     [events[0], {"subfail": name}, events[2], dict(report, subtests={name: ["fail", "pass"]})]):
+            with self.subTest(rows=rows):
+                status, evidence = parse(rows)
+                self.assertEqual(status, "BLOCKED")
+                self.assertIn(name, evidence["observed_tests"])
+
+
+class ProjectIntegration(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.before = Path(work.name) / "before"
+        self.after = Path(work.name) / "after"
+        self.before.mkdir()
+        self.after.mkdir()
+
+    @unittest.skipUnless(PYTHON_IMAGE, "requires TIMMY_GATE_PYTHON_IMAGE")
+    def test_python_package_import_and_fresh_scratch_per_client(self):
+        profile = dict(PROFILE, image=PYTHON_IMAGE)
+        for tree, tax in ((self.before, 1), (self.after, 2)):
+            package = tree / "route"
+            package.mkdir()
+            (package / "__init__.py").touch()
+            (package / "tax.py").write_text(f"tax = {tax}\n")
+            (package / "price.py").write_text("from .tax import tax\ndef total(value): return value + tax\n")
+            (tree / "test_total.py").write_text("""import unittest
+from route.price import total
+class Price(unittest.TestCase):
+    def test_tax(self):
+        self.assertEqual(total(3), 5)
+""")
+        probe = client("""from pathlib import Path
+from route.price import total
+marker = Path("/scratch/seen")
+assert not marker.exists()
+marker.touch()
+assert not Path("/project/route/price.py").stat().st_mode & 0o222
+print(total(7))
+""")
+        checks = [probe, dict(probe, case="repeat")]
+        results = runner.run(self.after, profile, checks, baseline=self.before, regressions=profile["required_tests"])
+        self.assertEqual([row["status"] for row in results], ["PASS"] * 4, results)
+        self.assertEqual(results[1]["evidence"]["baseline_regression"]["evidence"]["failed"],
+                         profile["required_tests"])
+        self.assertFalse((self.after / "seen").exists())
+
+    @unittest.skipUnless(PYTHON_IMAGE, "requires TIMMY_GATE_PYTHON_IMAGE")
+    def test_python_import_inside_the_named_test_detects_an_absent_api(self):
+        profile = dict(PROFILE, image=PYTHON_IMAGE, entry="price.py")
+        (self.before / "price.py").write_text("tax = 2\n")
+        (self.after / "price.py").write_text("tax = 2\ndef total(value): return value + tax\n")
+        (self.after / "test_total.py").write_text("""import unittest
+class Price(unittest.TestCase):
+    def test_tax(self):
+        from price import total
+        self.assertEqual(total(3), 5)
+""")
+        check = client("from price import total\nprint(total(7))\n")
+        before = runner.run(self.before, dict(profile, required_tests=[]), [check])
+        self.assertEqual(before[-1]["evidence"]["missing_symbols"], ["total"])
+        results = runner.run(self.after, profile, [check], baseline=self.before, regressions=profile["required_tests"])
+        self.assertEqual([row["status"] for row in results], ["PASS"] * 3, results)
+        proof = results[1]["evidence"]["baseline_regression"]["evidence"]
+        self.assertEqual(proof["missing_declarations"], {profile["required_tests"][0]: ["total"]})
+
+    @unittest.skipUnless(PYTHON_IMAGE, "requires TIMMY_GATE_PYTHON_IMAGE")
+    def test_python_subtests_pass_and_fail_as_one_named_regression(self):
+        profile = dict(PROFILE, image=PYTHON_IMAGE, entry="price.py")
+        name, = profile["required_tests"]
+        (self.before / "price.py").write_text("def total(value): return value\n")
+        (self.after / "price.py").write_text("def total(value): return value + 2\n")
+        (self.after / "test_total.py").write_text("""import unittest
+from price import total
+
+class Price(unittest.TestCase):
+    def test_tax(self):
+        for amount in (0, 3, 7):
+            with self.subTest(amount=amount):
+                self.assertEqual(total(amount), amount + 2)
+""")
+        results = runner.run(self.after, profile, [], baseline=self.before, regressions=[name])
+        self.assertEqual([row["status"] for row in results], ["PASS", "PASS"], results)
+        evidence = results[1]["evidence"]
+        self.assertEqual(evidence["passed"], [name])
+        self.assertEqual(evidence["count"], 1)
+        self.assertEqual(evidence["subtests"], {name: ["pass"] * 3})
+        replay = evidence["baseline_regression"]
+        self.assertEqual(replay["status"], "FAIL")
+        self.assertEqual(replay["evidence"]["failed"], [name])
+        self.assertEqual(replay["evidence"]["failure_count"], 1)
+        self.assertEqual(replay["evidence"]["subtests"], {name: ["fail"] * 3})
+
+    @unittest.skipUnless(PYTHON_IMAGE, "requires TIMMY_GATE_PYTHON_IMAGE")
+    def test_python_subtest_skip_error_dependency_and_interruption_preserve_parent(self):
+        profile = dict(PROFILE, image=PYTHON_IMAGE, entry="price.py")
+        name, = profile["required_tests"]
+        (self.after / "price.py").write_text("def total(value): return value + 2\n")
+        for action, status, key in (
+            ('self.skipTest("disabled")', "BLOCKED", "skipped"),
+            ("raise ValueError", "FAIL", "errors"),
+            ("import unavailable_dependency", "BLOCKED", "missing_dependencies"),
+            ("os._exit(0)", "BLOCKED", "observed_tests"),
+        ):
+            with self.subTest(action=action):
+                (self.after / "test_total.py").write_text(f"""import os
+import unittest
+from price import total
+
+class Price(unittest.TestCase):
+    def test_tax(self):
+        with self.subTest(amount=0):
+            self.assertEqual(total(0), 2)
+        with self.subTest(amount=3):
+            {action}
+""")
+                result = runner.run(self.after, profile, [])[1]
+                self.assertEqual(result["status"], status, result)
+                self.assertEqual(result["evidence"][key], [name])
+                self.assertNotIn("failed", result["evidence"])
+
+    @unittest.skipUnless(PYTHON_IMAGE, "requires TIMMY_GATE_PYTHON_IMAGE")
+    def test_python_baseline_exception_is_not_a_sensitive_assertion(self):
+        profile = dict(PROFILE, image=PYTHON_IMAGE, entry="price.py")
+        name, = profile["required_tests"]
+        (self.before / "price.py").write_text("def total(value): raise NotImplementedError\n")
+        (self.after / "price.py").write_text("def total(value): return value + 2\n")
+        for body in ("self.assertEqual(price.total(3), 5)",
+                     "with self.subTest(amount=3): self.assertEqual(price.total(3), 5)"):
+            with self.subTest(body=body):
+                (self.after / "test_total.py").write_text(f"""import unittest
+import price
+
+class Price(unittest.TestCase):
+    def test_tax(self):
+        {body}
+""")
+                result = runner.run(self.after, profile, [], baseline=self.before, regressions=[name])[1]
+                self.assertEqual(result["status"], "BLOCKED", result)
+                replay = result["evidence"]["baseline_regression"]
+                self.assertEqual(replay["status"], "FAIL")
+                self.assertEqual(replay["evidence"]["errors"], [name])
+                self.assertNotIn("failed", replay["evidence"])
+                self.assertNotIn("missing_declarations", replay["evidence"])
+
+    @unittest.skipUnless(PYTHON_IMAGE, "requires TIMMY_GATE_PYTHON_IMAGE")
+    def test_python_missing_api_cannot_hide_a_second_error_in_the_same_test(self):
+        profile = dict(PROFILE, image=PYTHON_IMAGE, entry="price.py")
+        name, = profile["required_tests"]
+        (self.before / "price.py").write_text("def total(value): raise NotImplementedError\n")
+        (self.after / "price.py").write_text("def total(value): return value + 2\ndef rebate(value): return value - 2\n")
+        for methods in (("total", "rebate"), ("rebate", "total")):
+            with self.subTest(methods=methods):
+                (self.after / "test_total.py").write_text(f"""import unittest
+import price
+
+class Price(unittest.TestCase):
+    def test_tax(self):
+        for method in {methods!r}:
+            with self.subTest(method=method):
+                getattr(price, method)(3)
+""")
+                result = runner.run(self.after, profile, [], baseline=self.before, regressions=[name])[1]
+                self.assertEqual(result["status"], "BLOCKED", result)
+                proof = result["evidence"]["baseline_regression"]["evidence"]
+                self.assertEqual(proof["errors"], [name])
+                self.assertNotIn("missing_declarations", proof)
+                self.assertNotIn("failed", proof)
+
+    @unittest.skipUnless(GO_IMAGE, "requires TIMMY_GATE_GO_IMAGE")
+    def test_go_library_and_missing_declaration_on_original(self):
+        name = "example.org/rates/pkg/price:TestTotal"
+        profile = dict(PROFILE, language="go", entry="pkg/price", image=GO_IMAGE, required_tests=[name],
+                       public_interface="example.org/rates/pkg/price.Total(value int) int")
+        for tree in (self.before, self.after):
+            (tree / "go.mod").write_text("module example.org/rates\n\ngo 1.24\n")
+            package = tree / "pkg/price"
+            package.mkdir(parents=True)
+            (package / "tax.go").write_text("package price\n\nconst tax = 2\n")
+            (package / "tax_test.go").write_text("""package price
+import "testing"
+func TestTax(t *testing.T) {
+    if tax != 2 { t.Fatal(tax) }
+}
+""")
+        package = self.after / "pkg/price"
+        (package / "price.go").write_text("package price\n\nfunc Total(value int) int { return value + tax }\n")
+        (package / "price_test.go").write_text("""package price
+import "testing"
+func TestTotal(t *testing.T) {
+    if Total(3) != 5 { t.Fatal("wrong total") }
+}
+""")
+        before = runner.run(self.before, dict(profile, required_tests=[]), [GO_CLIENT])
+        self.assertEqual([row["status"] for row in before], ["PASS", "PASS", "FAIL"], before)
+        self.assertEqual(before[-1]["evidence"]["missing_symbols"], ["Total"])
+        results = runner.run(self.after, profile, [GO_CLIENT], baseline=self.before, regressions=[name])
+        self.assertEqual([row["status"] for row in results], ["PASS"] * 3, results)
+        proof = results[1]["evidence"]["baseline_regression"]["evidence"]
+        self.assertEqual(proof["failed"], [name])
+        self.assertEqual(proof["missing_declarations"], {name: ["Total"]})
+        self.assertNotIn(GO_CLIENT["args"][0], canonical(results).decode())
+        self.assertFalse((package / "main.go").exists())
+
+    @unittest.skipUnless(GO_IMAGE, "requires TIMMY_GATE_GO_IMAGE")
+    def test_go_client_must_import_the_configured_package(self):
+        name = "example.org/rates:TestTotal"
+        profile = dict(PROFILE, language="go", entry=".", image=GO_IMAGE, required_tests=[name],
+                       public_interface="example.org/rates.Total(value int) int")
+        (self.after / "go.mod").write_text("module example.org/rates\n\ngo 1.24\n")
+        (self.after / "price.go").write_text("package price\nfunc Total(value int) int { return value + 2 }\n")
+        (self.after / "price_test.go").write_text("""package price
+import "testing"
+func TestTotal(t *testing.T) {
+    if Total(3) != 5 { t.Fatal("wrong total") }
+}
+""")
+        other = client('package main\nimport "fmt"\nfunc main(){ fmt.Print(9) }\n')
+        results = runner.run(self.after, profile, [other])
+        self.assertEqual([row["status"] for row in results], ["PASS", "PASS", "BLOCKED"], results)
+
+    @unittest.skipUnless(GO_IMAGE, "requires TIMMY_GATE_GO_IMAGE")
+    def test_compiler_failure_is_not_an_expected_exit_or_a_regression(self):
+        name = "example.org/rates/pkg/price:TestTotal"
+        profile = dict(PROFILE, language="go", entry="pkg/price", image=GO_IMAGE, required_tests=[name],
+                       public_interface="example.org/rates/pkg/price.Total(value int) int")
+        for tree in (self.before, self.after):
+            (tree / "go.mod").write_text("module example.org/rates\n\ngo 1.24\n")
+            package = tree / "pkg/price"
+            package.mkdir(parents=True)
+            (package / "price.go").write_text("package price\nfunc Total(value int) int { return value + 2 }\n")
+        package = self.after / "pkg/price"
+        (package / "helper.go").write_text("package price\nfunc helper() int { return 9 }\n")
+        (package / "price_test.go").write_text("""package price
+import "testing"
+func TestTotal(t *testing.T) {
+    if helper() != 9 { t.Fatal("wrong total") }
+}
+""")
+        broken = client(GO_CLIENT["args"][0].replace("Total", "Unknown"))
+        broken["expect"] = {"exit": 1, "stdout": {"op": "empty"}}
+        results = runner.run(self.after, profile, [broken], baseline=self.before, regressions=[name])
+        self.assertEqual([row["status"] for row in results], ["PASS", "BLOCKED", "FAIL"], results)
+
+
+if __name__ == "__main__":
+    unittest.main()

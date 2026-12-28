@@ -1,7 +1,7 @@
 PYTHON ?= python3
 PY = $(PYTHON) -I -B
 MODELS = $(patsubst tools/models/%.toml,%,$(wildcard tools/models/*.toml))
-.PHONY: all install install-model check check-fast check-generated build rule guide score test size test-rules test-repair compare-repair
+.PHONY: all install install-model check check-fast check-generated build rule guide score test size test-rules test-repair compare-repair benchmark leaderboard-transferia check-full
 
 # The checkout already contains the generated skills. Exercise a clean install.
 all:
@@ -19,7 +19,7 @@ install-model:
 	@test -n "$(MODEL)" || { echo 'Укажи MODEL, например make install-model MODEL=deepseek'; exit 2; }
 	@SKILL_MODEL="$(MODEL)" sh install.sh
 
-check: all check-generated check-try01 check-try03 check-try04 check-try05 check-quality check-diagnostic
+check: all check-generated check-try01 check-try03 check-try04 check-try05 check-quality check-diagnostic check-full
 	$(PY) tests/repair/experiment.py check
 	$(PY) -m unittest discover -s tests
 	$(PY) integrations/codex/test_hooks.py
@@ -27,6 +27,16 @@ check: all check-generated check-try01 check-try03 check-try04 check-try05 check
 	$(PY) -m unittest discover -s benchmark/codex_workflow
 	$(PY) bench/experiment.py score
 	$(PY) tools/privacy.py --local-ide
+
+benchmark: check-python
+	$(PYTHON) -B -m benchmark.full
+
+leaderboard-transferia: export SKILLS ?= timmy ousterhout
+leaderboard-transferia: check-python
+	$(PYTHON) -B -m benchmark.full --transferia --skills "$$SKILLS"
+
+check-full: check-python
+	$(PYTHON) -B -m unittest discover -s benchmark/full -t .
 
 .PHONY: check-try01
 check-try01: check-python

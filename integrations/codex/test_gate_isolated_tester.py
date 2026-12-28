@@ -83,6 +83,7 @@ class TesterTests(unittest.TestCase):
                 self.assertIn("features.shell_tool=false", args)
                 self.assertIn("code_mode_host", args)
                 self.assertIn("gpt-6.2-sol", args)
+                self.assertEqual(args[args.index("--effort") + 1], "medium")
                 self.assertEqual(decode(input.splitlines()[-1]), REQUEST)
                 return subprocess.CompletedProcess(args, 0, trace(self.message))
 
@@ -174,6 +175,38 @@ class TesterTests(unittest.TestCase):
             with self.subTest(output=output), patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)):
                 with self.assertRaises(ValueError):
                     isolated_tester.generate(REQUEST)
+
+    def test_usage_survives_rejection_without_saving_environment_or_diagnostics(self):
+        usage = {"input_tokens": 9, "cached_input_tokens": 3, "output_tokens": 4, "reasoning_output_tokens": 2}
+        output = trace({"type": "tool_call", "tool": "view_image"}, self.message).splitlines()
+        output[-1] = canonical({"type": "turn.completed", "usage": usage})
+        record = {}
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"\n".join(output), b"secret")):
+            with self.assertRaisesRegex(ValueError, "used a tool"):
+                isolated_tester.generate(REQUEST, record=record)
+        self.assertEqual(record["inputs"], REQUEST)
+        self.assertEqual(decode(record["prompt"].splitlines()[-1]), REQUEST)
+        self.assertEqual(record["usage"], usage)
+        self.assertIsNone(record["packet"])
+        self.assertGreaterEqual(record["elapsed_seconds"], 0)
+        self.assertNotIn("secret", canonical(record).decode())
+        self.assertNotIn("INHERITED", canonical(record).decode())
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("tester", 60, output=b"\n".join(output))):
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                isolated_tester.generate(REQUEST, record=record)
+        self.assertEqual(record["usage"], usage)
+
+    def test_quota_failure_is_recorded_without_publishing_diagnostics(self):
+        record = {}
+        output = subprocess.CompletedProcess([], 1, b"", b"usage limit: private details")
+        timeout = subprocess.TimeoutExpired("tester", 60, stderr=output.stderr)
+        partial = subprocess.TimeoutExpired("tester", 60, output=b"rate_limit_exceeded")
+        for result in (output, timeout, partial):
+            with self.subTest(result=result), patch("subprocess.run", side_effect=[result]), \
+                    self.assertRaises(ValueError):
+                isolated_tester.generate(REQUEST, record=record)
+            self.assertTrue(record.pop("quota_exhausted"))
+            self.assertNotIn("private details", canonical(record).decode())
 
     def test_non_loopback_resolution_is_refused_before_launch(self):
         with patch("socket.gethostbyname", return_value=str(ipaddress.IPv4Address(0))), patch("subprocess.run") as run:

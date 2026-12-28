@@ -1,0 +1,14 @@
+alpine:3.23.4@sha256:5b10f432ef3da1b8d4c7eb6c487f2f5a8f096bc91145e68878dd4a5019afde11
+linux-virt=6.18.71-r0
+mkinitfs=3.13.0-r0
+docker-engine=29.5.2-r0
+docker-cli=29.5.2-r0
+docker-registry=2.8.3-r23
+iproute2=6.17.0-r0
+iptables=1.8.11-r1
+kmod=34.2-r1
+e2fsprogs=1.47.3-r0
+mount=2.41.6-r1
+kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a
+busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
+https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-arm64 sha256:7ea2de9d2d190022ed4a8a4e3ac0636c8a455e460b9a13ccf19f15d07f4f00eb

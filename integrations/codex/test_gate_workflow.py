@@ -457,6 +457,7 @@ class Workflow(unittest.TestCase):
         from gate import python_cli, runner
 
         sandbox = object.__new__(runner._Sandbox)
+        sandbox.large_go = False
         sandbox.source = "source"
         output = subprocess.CompletedProcess([], 1, b'{"start":"case"}\n{"fail":"case"}\n', b"")
         with patch.object(sandbox, "_create", return_value="container"), \

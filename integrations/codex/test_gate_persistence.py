@@ -402,7 +402,7 @@ os._exit(11)
             self.assertEqual(self.current(), "BLOCKED")
 
     def test_stale_after_revision_change_during_receipt_verification(self):
-        def supersede(root):
+        def supersede(root, *, profile):
             self.assertEqual(root, self.root)
             self.store.begin(self.run, 3, "new")
             return "tree"

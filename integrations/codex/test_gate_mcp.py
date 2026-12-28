@@ -1,5 +1,7 @@
-"""MCP calls cross the actual hook and gate store. Only the model and runner are simulated."""
+"""MCP calls cross the actual hook and gate store."""
 
+from contextlib import contextmanager
+import os
 import re
 import shutil
 import subprocess
@@ -9,7 +11,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from gate.contracts import canonical, decode, observation
+from gate.isolated_tester import generate as generate_packet
 from gate.persistence import receipt
+from gate.runner import run as run_project
 from gate.store import Store
 from gate_mcp import dispatch
 from review_hook import digest, handle_event, request_recheck
@@ -211,6 +215,251 @@ class GateMcpTests(unittest.TestCase):
         self.assertEqual(repeated["status"], "PASS")
         self.assertEqual(repeated["ticket"], first["ticket"])
         self.tester.assert_called_once()
+
+    def project_prompt(self, *, name="test_price.Price.test_total", prompt="Include a tax of 2 in the total."):
+        path = self.directory / "profile.json"
+        profile, = decode(path.read_bytes())
+        profile.update(language="python", adapter="project", fixture="project", entry="price.py",
+                       public_interface="price.total(amount: int) -> int", allowed_args=[], required_tests=[name])
+        path.write_bytes(canonical([profile]))
+        self.event.update(session_id="project", turn_id="first")
+        self.prompt = prompt
+        context = self.send("UserPromptSubmit", prompt=self.prompt)["hookSpecificOutput"]["additionalContext"]
+        self.run_id = re.search(r"Quality Gate R=(\w+)", context)[1]
+        self.requirement = dict(self.requirement, kind="add", when="amount is 7", expect="9", regression=name)
+        self.begin = dict(action="begin", run=self.run_id,
+                          data=dict(request=self.prompt, requirements=[self.requirement]))
+        self.case = dict(self.case, adapter="project", fixture="project", args=["import price\nprint(price.total(7))"],
+                         expect={"exit": 0, "stdout": {"op": "json", "value": 9}})
+
+    def test_project_tester_records_each_attempt_and_reuses_the_admitted_packet(self):
+        self.project_prompt()
+        query = self.invoke(dict(action="status", run=self.run_id))
+        self.assertEqual(query["contract"]["entry"], "price.py")
+        self.tester.side_effect = generate_packet
+        usage = {"input_tokens": 120, "output_tokens": 51}
+
+        def fake_cli(home, binary, prompt, **kwargs):
+            inputs = decode(prompt.splitlines()[-1])
+            self.assertEqual(inputs["language"], "python")
+            self.assertEqual(inputs["entry"], "price.py")
+            self.assertNotIn(str(self.root), prompt.decode())
+            valid = dict(assignment=inputs["assignment"], gaps=[], questions=[], cases=[self.case])
+            packet = dict(valid, gaps=["unresolved"]) if self.tester.call_count == 1 else valid
+            message = {"type": "agent_message", "text": canonical(packet).decode()}
+            events = [{"type": "thread.started"}, {"type": "turn.started"},
+                      {"type": "item.completed", "item": message}, {"type": "turn.completed", "usage": usage}]
+            return b"\n".join(map(canonical, events))
+
+        with patch.dict(os.environ, {"TIMMY_TESTER_CODEX": "/usr/bin/true"}), \
+                patch("gate.isolated_tester._run", side_effect=fake_cli):
+            self.assertEqual(self.invoke(self.begin)["status"], "BLOCKED")
+            self.assertEqual(self.invoke(self.begin)["status"], "PASS")
+            self.assertTrue(self.invoke(self.begin)["reuse_packet"])
+        path = self.directory / "tester" / f"{self.run_id}.json"
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        attempts = decode(path.read_bytes())["attempts"]
+        self.assertEqual([attempt["status"] for attempt in attempts], ["BLOCKED", "PASS"])
+        self.assertEqual([attempt["usage"] for attempt in attempts], [usage, usage])
+        self.assertEqual(attempts[1]["packet"], self.store.read(self.run_id)["tester_packet"])
+        self.assertEqual(attempts[1]["packet_hash"], self.store.read(self.run_id)["packet_hash"])
+        self.assertEqual(attempts[1]["inputs"], decode(attempts[1]["prompt"].splitlines()[-1]))
+        self.send("SessionEnd")
+        self.assertEqual(decode(path.read_bytes())["attempts"], attempts)
+
+    def test_project_tester_quota_refusal_prevents_a_second_paid_attempt(self):
+        self.project_prompt()
+
+        def generate(request, *, record):
+            record["quota_exhausted"] = True
+            raise ValueError("isolated tester failed")
+
+        with patch("gate.isolated_tester.generate", side_effect=generate) as invoke:
+            for _ in range(2):
+                self.assertEqual(self.invoke(self.begin)["status"], "BLOCKED")
+            invoke.assert_called_once()
+
+    def test_project_tester_never_follows_a_record_symlink(self):
+        self.project_prompt()
+        path = self.directory / "tester" / f"{self.run_id}.json"
+        path.parent.mkdir(mode=0o700)
+        other = self.root.parent / "other.json"
+        other.write_bytes(b"untouched")
+        path.symlink_to(other)
+        self.tester.side_effect = lambda request, **kwargs: dict(
+            assignment=request["assignment"], cases=[self.case], gaps=[], questions=[])
+        self.assertEqual(self.invoke(self.begin)["status"], "BLOCKED")
+        self.assertEqual(other.read_bytes(), b"untouched")
+        self.assertNotIn("packet_hash", self.store.read(self.run_id))
+
+    def test_project_tester_sees_only_public_process_obligations(self):
+        path = self.directory / "profile.json"
+        profile, = decode(path.read_bytes())
+        profile["deferred"] = {"integration": {"stage": "release", "delay_ms": 1500}}
+        profile["inspections"] = [dict(id="design", source="policy", kind="keep", when="price",
+                                       expect="one owner", proof="inspection", role="timmy_reviewer", stage="now")]
+        path.write_bytes(canonical([profile]))
+        self.project_prompt()
+        self.begin["data"]["requirements"].append(dict(
+            id="load", source="policy", kind="keep", when="load", expect="bounded", proof="project",
+            stage="release", regression="integration"))
+
+        def generate(request, **kwargs):
+            names = ("source", "kind", "when", "expect")
+            self.assertEqual(request["requirements"], [{name: self.requirement[name] for name in names}])
+            self.assertNotIn(self.requirement["regression"], canonical(request).decode())
+            self.assertEqual(request["prompt"], self.prompt)
+            return dict(assignment=request["assignment"], cases=[self.case], gaps=[], questions=[])
+
+        self.tester.side_effect = generate
+        self.assertEqual(self.invoke(self.begin)["status"], "PASS")
+        state = self.store.read(self.run_id)
+        self.assertEqual([item["id"] for item in state["requirements"]], [self.requirement["id"], "load", "design"])
+
+    def test_project_cases_bind_to_verbatim_public_sources(self):
+        self.project_prompt()
+        product = dict(self.requirement, id="product", source="For non-negative integers return their product, including zero.")
+        negative = dict(self.requirement, id="negative-count", source="For negative count raise ValueError.")
+        self.begin["data"]["requirements"] = [product, negative]
+        sources = [product["source"], negative["source"]]
+
+        def generate(request, **kwargs):
+            self.assertEqual([item["source"] for item in request["requirements"]], sources)
+            self.assertTrue(all("id" not in item for item in request["requirements"]))
+            checks = [dict(self.case, case=f"check-{index}", source=source)
+                      for index, source in enumerate([*sources, sources[0]])]
+            if self.tester.call_count == 1:
+                checks[0]["source"] = product["id"]
+            if self.tester.call_count == 2:
+                checks[1]["source"] = negative["source"].removesuffix(".")
+            return dict(assignment=request["assignment"], cases=checks, gaps=[], questions=[])
+
+        self.tester.side_effect = generate
+        for expected in ("BLOCKED", "BLOCKED", "PASS"):
+            self.assertEqual(self.invoke(self.begin)["status"], expected)
+        packet = self.store.read(self.run_id)["tester_packet"]
+        self.assertEqual([case["source"] for case in packet["cases"]], [*sources, sources[0]])
+
+    def test_project_requires_an_independent_difference_before_writes(self):
+        self.project_prompt()
+        self.tester.side_effect = lambda request, **kwargs: dict(
+            assignment=request["assignment"], cases=[self.case], gaps=[], questions=[])
+        first = self.invoke(self.begin)
+        freeze = dict(action="freeze", run=self.run_id)
+        result = self.invoke(freeze)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("baseline", result["reason"])
+        self.denied(self.send("PreToolUse", **self.call({"patch": "*** Begin Patch\n*** End Patch"}, "apply_patch")))
+        self.assertNotEqual(self.invoke(self.begin)["ticket"], first["ticket"])
+        self.assertEqual(self.tester.call_count, 2)
+
+    def test_project_missing_declaration_must_match_the_independent_client(self):
+        self.project_prompt()
+        self.tester.side_effect = lambda request, **kwargs: dict(
+            assignment=request["assignment"], cases=[self.case], gaps=[], questions=[])
+        name = self.requirement["regression"]
+        replay = observation("tests", "FAIL", {"failed": [name], "missing_declarations": {name: ["helper"]}})
+
+        def run(tree, profile, cases, *, baseline=None, regressions=()):
+            proof = {"discovered": ["test_smoke.Smoke.test_import"]}
+            if baseline:
+                proof.update(passed=[name], baseline_regression=replay)
+                proof["discovered"].append(name)
+            case = observation(self.case["case"], "PASS" if baseline else "FAIL", {"missing_symbols": ["total"]})
+            return [observation("build", "PASS", "built"), observation("tests", "PASS", proof), case]
+
+        self.mock("gate.runner.run", run)
+        result = self.invoke(self.submit_candidate())
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["results"][1]["evidence"]["unconfirmed_declarations"], {name: ["helper"]})
+        self.denied(self.review())
+
+    @unittest.skipUnless(os.environ.get("TIMMY_GATE_PYTHON_IMAGE"), "requires TIMMY_GATE_PYTHON_IMAGE")
+    def test_project_repair_receipt_and_next_change_preserve_the_independent_client(self):
+        self.mock("gate.runner.run", run_project)
+        self.tester.side_effect = lambda request, **kwargs: dict(
+            assignment=request["assignment"], cases=[self.case], gaps=[], questions=[])
+        path = self.directory / "profile.json"
+        profile, = decode(path.read_bytes())
+        profile["image"] = os.environ["TIMMY_GATE_PYTHON_IMAGE"]
+        path.write_bytes(canonical([profile]))
+        source = self.root / "price.py"
+        original = "def total(amount): return amount\n"
+        source.write_text(original)
+        (self.root / "test_smoke.py").write_text("""import unittest, price
+class Smoke(unittest.TestCase):
+    def test_zero(self):
+        self.assertIn(price.total(0), (0, 2))
+""")
+        bank = self.root / "timmy_regressions.json"
+        self.project_prompt()
+        self.denied(self.send("PreToolUse", **self.call({"patch": "*** Begin Patch\n*** End Patch"}, "apply_patch")))
+        self.assertEqual(self.invoke(self.begin)["status"], "PASS")
+        frozen = self.invoke(dict(action="freeze", run=self.run_id))
+        self.assertEqual(frozen["status"], "PASS", frozen)
+        self.assertEqual(source.read_text(), original)
+        check = dict(action="check", run=self.run_id)
+        correct = "def total(amount): return amount + 2\n"
+        broken = "def total(amount): return amount if amount == 7 else amount + 2\n"
+        with self.project_edit():
+            source.write_text(broken)
+            (self.root / "test_price.py").write_text("""import unittest, price
+class Price(unittest.TestCase):
+    def test_total(self):
+        self.assertEqual(price.total(3), 5)
+""")
+            bank.write_bytes(canonical(frozen["cases"]))
+        failed = self.invoke(check)
+        self.assertEqual([row["status"] for row in failed["results"]], ["PASS", "PASS", "FAIL"], failed)
+        self.denied(self.review())
+        with self.project_edit():
+            source.write_text(correct)
+        repaired = self.invoke(check)
+        self.assertEqual(repaired["status"], "PASS", repaired)
+        self.assertNotEqual(repaired["key"], failed["key"])
+        self.assertEqual(self.invoke(check), repaired)
+        self.approve_reviews()
+        self.assertEqual(self.send("Stop"), {})
+        self.send("SessionEnd")
+        verdict = receipt(self.directory, self.root, self.run_id)
+        self.assertEqual(verdict["status"], "PASS")
+        self.assertEqual(len(set(verdict["reviewers"])), 4)
+
+        self.project_prompt(name="test_discount.Price.test_discount", prompt="Add discount(amount) to subtract 2.")
+        self.requirement.update(when="amount is 8", expect="6")
+        self.case = dict(self.case, case="discount", args=["import price\nprint(price.discount(8))"],
+                         expect={"exit": 0, "stdout": {"op": "json", "value": 6}})
+        self.assertEqual(self.invoke(self.begin)["status"], "PASS")
+        second = self.invoke(dict(action="freeze", run=self.run_id))
+        self.assertEqual(second["status"], "PASS", second)
+        check = dict(action="check", run=self.run_id)
+        discount = "def discount(amount): return amount - 2\n"
+        with self.project_edit():
+            source.write_text(broken + discount)
+            (self.root / "test_discount.py").write_text("""import unittest, price
+class Price(unittest.TestCase):
+    def test_discount(self):
+        self.assertEqual(price.discount(5), 3)
+""")
+            bank.write_bytes(canonical(frozen["cases"] + second["cases"]))
+        failed = self.invoke(check)
+        self.assertEqual(failed["historical"], ["previous-0"])
+        self.assertEqual([row["status"] for row in failed["results"]], ["PASS", "PASS", "PASS", "FAIL"], failed)
+        with self.project_edit():
+            source.write_text(correct + discount)
+        final = self.invoke(check)
+        self.assertEqual(final["status"], "PASS", final)
+        self.approve_reviews()
+        self.assertEqual(self.send("Stop"), {})
+        self.assertEqual(receipt(self.directory, self.root, self.run_id)["status"], "PASS")
+
+    @contextmanager
+    def project_edit(self):
+        call = self.call({"patch": "*** Begin Patch\n*** End Patch"}, "apply_patch")
+        self.assertEqual(self.send("PreToolUse", **call), {})
+        yield
+        self.send("PostToolUse", **call)
 
     def test_freeze_cannot_replace_the_testers_packet(self):
         result = self.invoke(self.begin)
@@ -454,8 +703,10 @@ class GateMcpTests(unittest.TestCase):
         (self.directory / "installation.json").write_bytes(canonical(config))
         with patch("gate.client.subprocess"), patch("gate.client.Client") as factory:
             client = factory.return_value
-            client.start.return_value = ("same-thread", self.event["session_id"])
+            client.thread = "same-thread"
+            client.start.return_value = (client.thread, self.event["session_id"])
             client.bind.return_value = "verified"
+            client._check_hooks.return_value = "verified"
             client.run.side_effect = run
             return run_session(self.directory, self.root, "/codex", self.prompt, answer=answer)
 

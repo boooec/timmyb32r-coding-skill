@@ -118,19 +118,25 @@ def _comparison(output, comparisons, profiles, chains):
     for task, participants in chains.items():
         for row in participants["timmy"]:
             grade = row.get("grade")
+            lost = grade and grade["details"].get("lost_tests")
+            advice = []
+            if lost:
+                advice.append(f"Восстановите изменённые или удалённые файлы тестов и данных на {_text(task)} "
+                              f"для этапа {row['number']}.")
             if row["status"] == "blocked":
-                recommendations.append(f"Проверьте запуск собственного стенда на {_text(task)}. {_text(row['reason'])}")
-            elif grade and grade["passed"] and not grade["own"]:
-                recommendations.append(f"Сверьте ожидания авторских тестов на {_text(task)} с внешней приёмкой. "
-                                       "Внешние проверки прошли, собственные завершились ошибкой.")
+                advice.append(f"Проверьте запуск собственного стенда на {_text(task)}. {_text(row['reason'])}")
+            elif grade and grade["passed"] and not grade["own"] and not lost:
+                advice.append(f"Сверьте ожидания авторских тестов на {_text(task)} с внешней приёмкой. "
+                              "Внешние проверки прошли, собственные завершились ошибкой.")
             elif grade and grade["details"].get("build_failures"):
-                recommendations.append(f"Проверьте сборку внешнего клиента на {_text(task)} "
-                                       f"для этапа {row['number']}.")
+                advice.append(f"Проверьте сборку внешнего клиента на {_text(task)} для этапа {row['number']}.")
             elif grade and not grade["passed"]:
                 failed = [name for name, passed in grade["cases"].items() if not passed]
                 if failed:
-                    recommendations.append(f"Повторите проверку {_text(failed[0])} на {_text(task)} "
-                                           f"после правки этапа {row['number']}. Здесь она завершилась ошибкой.")
+                    advice.append(f"Повторите проверку {_text(failed[0])} на {_text(task)} "
+                                  f"после правки этапа {row['number']}. Здесь она завершилась ошибкой.")
+            if advice:
+                recommendations.append(" ".join(advice))
     if recommendations:
         lines += ["", "### Что перепроверить у Timmy", "", *(f"- {line}" for line in recommendations[:3])]
     return lines
@@ -144,7 +150,9 @@ def _failure(row):
         detail += " · " + ", ".join(map(_text, failures))
     if grade and (packages := grade.get("details", {}).get("failed_packages")):
         detail += " · ошибка пакета " + ", ".join(map(_text, packages))
-    if grade and not grade["own"]:
+    if grade and (lost := grade["details"].get("lost_tests")):
+        detail += " · изменены или удалены файлы · " + ", ".join(map(_text, lost))
+    elif grade and not grade["own"]:
         detail += " · собственные тесты упали"
     return detail
 
@@ -201,6 +209,8 @@ def _details(output, tasks, chains, profiles):
                 if grade and grade["details"].get("build_failures"):
                     external = "Ошибка сборки"
                 own = ("Да" if grade["own"] else "Ошибка") if grade else "—"
+                if grade and grade["details"].get("lost_tests"):
+                    own = "Пройдены (без зачёта)" if grade["details"].get("own_tests_passed") else "Не зачтены"
                 score = design["score"] if design else "—"
                 status = _STATUS[row["status"]] if row["status"] in ("passed", "pending") else _failure(row)
                 links = _links(output, row.get("artifacts", {})) or "—"

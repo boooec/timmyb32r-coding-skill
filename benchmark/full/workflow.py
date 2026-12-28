@@ -103,7 +103,8 @@ def _evaluate(output, task, arm, number, folder, local, budget, stage, receipt, 
                              lambda: _external_grade(output, task, number, after))
         lost = _protected_tests(before, after, task["language"])
         if lost:
-            grade = {**grade, "own": False, "details": {**grade["details"], "lost_tests": lost}}
+            details = {**grade["details"], "lost_tests": lost, "own_tests_passed": grade["own"]}
+            grade = {**grade, "own": False, "details": details}
         row["grade"] = grade
         if row["status"] != "blocked":
             if grade["passed"] and grade["own"]:
@@ -111,6 +112,8 @@ def _evaluate(output, task, arm, number, folder, local, budget, stage, receipt, 
             elif not grade["passed"]:
                 row["reason"] = ("Ошибка сборки внешних проверок" if grade["details"].get("build_failures")
                                  else "Провалена внешняя приёмка")
+            elif lost:
+                row["reason"] = "Нарушено требование сохранить тесты и тестовые данные"
             else:
                 row["reason"] = "Провалены собственные тесты или изменены прежние тесты"
         design = _judge(folder, local, budget, stage["prompt"], before, after)

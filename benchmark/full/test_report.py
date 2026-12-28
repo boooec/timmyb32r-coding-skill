@@ -72,6 +72,28 @@ class ReportTest(unittest.TestCase):
         self.assertIn("Проверьте сборку внешнего клиента", self.markdown)
         self.assertNotIn("TestContractBalance", self.markdown)
 
+    def test_missing_test_files_keep_build_and_blocked_diagnostics(self):
+        for status, reason, advice in (
+            ("failed", "Ошибка сборки внешних проверок", "Проверьте сборку внешнего клиента"),
+            ("blocked", "Docker stopped", "Проверьте запуск собственного стенда"),
+        ):
+            with self.subTest(status=status):
+                row = stage("timmy", 2, cases={"TestContractBalance": False}, own=False)
+                row.update(status=status, reason=reason)
+                row["grade"]["details"] = dict(build_failures=["ledger"], failed_packages=["ledger"],
+                                               lost_tests=["testdata/default.json"], own_tests_passed=False)
+                self.rows[1] = row
+                self.rows[3] = stage("api", 2, cases={"TestContractBalance": True})
+                summary = self.build()
+                self.assertEqual(summary["arms"]["timmy"]["by_status"], {"passed": 1, status: 1})
+                self.assertIn(reason, self.markdown)
+                self.assertIn("ошибка пакета ledger", self.markdown)
+                self.assertIn("testdata/default.json", self.markdown)
+                self.assertIn("| Ошибка сборки | Не зачтены |", self.markdown)
+                self.assertIn("Восстановите изменённые или удалённые файлы", self.markdown)
+                self.assertIn(advice, self.markdown)
+                self.assertNotIn("TestContractBalance", self.markdown)
+
     def test_design_breaks_ties_after_averaging_each_chain(self):
         self.plan["tasks"].append(task("clock", 1))
         self.rows = [stage("timmy", score=4), stage("timmy", 2, score=4),

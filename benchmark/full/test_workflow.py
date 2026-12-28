@@ -181,8 +181,43 @@ class RunTest(unittest.TestCase):
                 self.assertEqual(additions["grade"], grade)
             with self.subTest(language=language, stage="lost tests"):
                 self.assertEqual(lost["status"], "failed")
-                details = {**grade["details"], "lost_tests": sorted((*tests, added, fixture))}
+                details = {**grade["details"], "lost_tests": sorted((*tests, added, fixture)), "own_tests_passed": True}
                 self.assertEqual(lost["grade"], {**grade, "own": False, "details": details})
+
+    def test_report_explains_test_file_loss_without_changing_acceptance(self):
+        self.task["stages"] = 1
+        fixture = "testdata/[prices]|*.json"
+        before = {"api.py": b"initial", "test_price.py": b"test", fixture: b"fixture"}
+        changed = {"api.py": b"solution", fixture: b"changed"}
+        rows = []
+        self.grade.side_effect = None
+        for arm, passed in (("timmy", True), ("vanilla", False)):
+            raw = dict(passed=passed, cases={"accept_price": passed}, own=passed, details={})
+            self.grade.return_value = raw
+            folder = self.output / arm
+            rows.append(workflow._evaluate(self.output, self.task, arm, 1, folder, None, self.budget,
+                                           {"prompt": "Update"}, _receipt("SUBMITTED"), before, changed))
+            self.assertEqual(artifacts.read_json(folder / "grade.json")["result"], raw)
+
+        result = report.build(self.output, self.plan, rows, {})
+        for arm in self.plan["arms"]:
+            self.assertEqual(result["arms"][arm]["by_status"], {"failed": 1})
+            self.assertEqual(result["arms"][arm]["passed"], 0)
+            self.assertIsNone(result["arms"][arm]["design"])
+        markdown = (self.output / "report.md").read_text()
+        timmy = next(line for line in markdown.splitlines() if line.startswith("| Timmy | 1 |"))
+        rival = next(line for line in markdown.splitlines() if line.startswith("| Vanilla | 1 |"))
+        for line in (timmy, rival):
+            self.assertIn(r"test\_price.py", line)
+            self.assertIn(r"testdata/\[prices\]\|\*.json", line)
+        self.assertIn("Нарушено требование сохранить тесты", timmy)
+        self.assertIn("| Пройдены (без зачёта) |", timmy)
+        self.assertIn("| Не зачтены |", rival)
+        self.assertIn("Провалена внешняя приёмка", rival)
+        self.assertIn(r"accept\_price", rival)
+        self.assertIn("Восстановите изменённые или удалённые файлы", markdown)
+        self.assertNotIn("собственные тесты упали", markdown)
+        self.assertNotIn("Сверьте ожидания авторских тестов", markdown)
 
     def test_interrupted_shared_grade_replays_only_the_accepted_submission(self):
         grade = self.grade.side_effect

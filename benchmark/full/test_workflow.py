@@ -138,6 +138,52 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.judge.call_count, 2)
         self.assertFalse((folder / "result.json").exists())
 
+    def test_chain_protects_previous_tests_and_fixtures_after_resuming(self):
+        for language, tests, ordinary, added in (
+            ("python", ("test.py", "tests.py", "pkg/testPrice.py", "test_existing.py"),
+             "test_output.json", "test_added.py"),
+            ("go", ("pkg/price_test.go",), "pkg/test_helper.go", "pkg/added_test.go"),
+        ):
+            self.task.update(id=language, language=language, stages=3)
+            fixture = "pkg/testdata/inputs/price.json"
+            edits = (
+                dict.fromkeys((*tests, ordinary, fixture), b"initial"),
+                {ordinary: b"updated", added: b"new test", "testdata/new.json": b"new fixture"},
+                {**dict.fromkeys((*tests, added)), fixture: b"updated"},
+            )
+
+            @contextmanager
+            def conversation(local, frozen, home, project, arm, participant, profile):
+                def submit(prompt, profile, *, before_send):
+                    before_send()
+                    for name, content in edits[profile["stage"] - 1].items():
+                        path = project / name
+                        if content is None:
+                            path.unlink()
+                        else:
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            path.write_bytes(content)
+                    return _receipt("SUBMITTED")
+
+                yield Mock(run=submit)
+
+            grade = dict(passed=True, cases={"accept": True}, own=True, details={"checker": "passed"})
+            self.grade.side_effect = [grade, catalog.Blocked("Docker stopped"), grade, grade]
+            with patch.object(author, "conversation", conversation):
+                with self.assertRaises(catalog.Blocked):
+                    self.chain("vanilla")
+                self.chain("vanilla")
+
+            initial, additions, lost = list(workflow.rows(self.output, self.plan))
+            with self.subTest(language=language, stage="additions"):
+                self.assertEqual(initial["status"], "passed")
+                self.assertEqual(additions["status"], "passed")
+                self.assertEqual(additions["grade"], grade)
+            with self.subTest(language=language, stage="lost tests"):
+                self.assertEqual(lost["status"], "failed")
+                details = {**grade["details"], "lost_tests": sorted((*tests, added, fixture))}
+                self.assertEqual(lost["grade"], {**grade, "own": False, "details": details})
+
     def test_interrupted_shared_grade_replays_only_the_accepted_submission(self):
         grade = self.grade.side_effect
         self.grade.side_effect = catalog.Blocked("Docker stopped")

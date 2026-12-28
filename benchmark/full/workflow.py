@@ -5,7 +5,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from integrations.codex.gate import go_cli, python_cli, snapshot
+
 from . import artifacts, author, catalog, catalog_checks, judge, quota, records
+
+_TEST_PATTERNS = {"go": go_cli.TEST_FILES, "python": python_cli.TEST_FILES}
 
 
 def _restore(project, files):
@@ -25,9 +29,12 @@ def _restore(project, files):
 def stage_input(task, number, project):
     stage = catalog.prepare(task, number, project)
     profile = {**stage["profile"], "image": catalog.image(task)}
-    prompt = stage["prompt"] + ("\nUse the available project tools, run tests and deliver the finished change. "
-                                "Only behavior specified by the public contract is required. "
-                                "Document reasonable assumptions where the contract leaves a choice.")
+    pattern = _TEST_PATTERNS[task["language"]]
+    prompt = stage["prompt"] + (
+        f"\nKeep existing {pattern} files and files inside testdata directories unchanged. "
+        "Use the available project tools, run tests and deliver the finished change. "
+        "Only behavior specified by the public contract is required. "
+        "Document reasonable assumptions where the contract leaves a choice.")
     return {"prompt": prompt, "profile": profile}
 
 
@@ -50,10 +57,10 @@ def _external_grade(output, task, number, files):
         return catalog.grade(task, number, project, reference)
 
 
-def _protected_tests(before, after):
+def _protected_tests(before, after, language):
+    pattern = _TEST_PATTERNS[language]
     return sorted(name for name, data in before.items()
-                  if (name.endswith("_test.go") or Path(name).name.startswith("test_")
-                      or "testdata" in Path(name).parts[:-1]) and after.get(name) != data)
+                  if after.get(name) != data and snapshot.is_test_path(Path(name), pattern))
 
 
 def _artifacts(output, path):
@@ -94,7 +101,7 @@ def _evaluate(output, task, arm, number, folder, local, budget, stage, receipt, 
         } for name in changed if name != "timmy_regressions.json"})
         grade = records.once(folder / "grade.json", [task, number, records.snapshot(output, after)],
                              lambda: _external_grade(output, task, number, after))
-        lost = _protected_tests(before, after)
+        lost = _protected_tests(before, after, task["language"])
         if lost:
             grade = {**grade, "own": False, "details": {**grade["details"], "lost_tests": lost}}
         row["grade"] = grade

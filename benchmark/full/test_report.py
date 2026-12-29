@@ -181,6 +181,25 @@ class ReportTest(unittest.TestCase):
         self.assertIn("Правка", self.markdown)
         self.assertIn("Тестировщик", self.markdown)
 
+    def test_stage_changes_skip_pairs_with_rejected_submissions(self):
+        self.plan["arms"].pop("api")
+        self.plan["tasks"][0]["stages"] = 4
+        rejected = stage("timmy", 2, cases={"balance": False}, own=False)
+        rejected["grade"]["details"]["invalid_candidate"] = "Empty or missing solution.py"
+        rejected["phases"] = [
+            dict(name="Черновик", cases={"balance": False}),
+            dict(name="Правка", cases={"balance": True}),
+        ]
+        self.rows = [stage("timmy"), rejected, stage("timmy", 3), stage("timmy", 4)]
+
+        timmy = self.build()["arms"]["timmy"]
+        self.assertEqual(timmy["transitions"], [
+            dict(before="Черновик", after="Правка", samples=1, gained=1, lost=0, retained=0, added=0, removed=0),
+            dict(before="Этап 3", after="Этап 4", samples=1, gained=0, lost=0, retained=1, added=0, removed=0),
+        ])
+        stage_lines = [line for line in self.markdown.splitlines() if line.startswith("| timmy | Этап ")]
+        self.assertEqual(stage_lines, ["| timmy | Этап 3 | Этап 4 | 1 | 1 | 0 | 0 | 0 | 0 |"])
+
     def test_invalid_receipts_do_not_replace_the_report(self):
         expected = self.build()
         original = self.rows[0]

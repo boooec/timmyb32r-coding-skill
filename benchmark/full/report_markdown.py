@@ -118,7 +118,8 @@ def _comparison(output, comparisons, profiles, chains):
     for task, participants in chains.items():
         for row in participants["timmy"]:
             grade = row.get("grade")
-            lost = grade and grade["details"].get("lost_tests")
+            details = grade["details"] if grade else {}
+            lost = details.get("lost_tests")
             advice = []
             if lost:
                 advice.append(f"Восстановите изменённые или удалённые файлы тестов и данных на {_text(task)} "
@@ -128,9 +129,9 @@ def _comparison(output, comparisons, profiles, chains):
             elif grade and grade["passed"] and not grade["own"] and not lost:
                 advice.append(f"Сверьте ожидания авторских тестов на {_text(task)} с внешней приёмкой. "
                               "Внешние проверки прошли, собственные завершились ошибкой.")
-            elif grade and grade["details"].get("build_failures"):
+            elif details.get("build_failures"):
                 advice.append(f"Проверьте сборку внешнего клиента на {_text(task)} для этапа {row['number']}.")
-            elif grade and not grade["passed"]:
+            elif grade and not grade["passed"] and "invalid_candidate" not in details:
                 failed = [name for name, passed in grade["cases"].items() if not passed]
                 if failed:
                     advice.append(f"Повторите проверку {_text(failed[0])} на {_text(task)} "
@@ -144,15 +145,22 @@ def _comparison(output, comparisons, profiles, chains):
 
 def _failure(row):
     grade = row.get("grade")
-    failures = [name for name, passed in grade["cases"].items() if not passed] if grade else []
-    detail = f"{_STATUS[row['status']]} · {_text(row['reason'])}"
-    if failures and not grade["details"].get("build_failures"):
-        detail += " · " + ", ".join(map(_text, failures))
-    if grade and (packages := grade.get("details", {}).get("failed_packages")):
+    details = grade["details"] if grade else {}
+    rejected = "invalid_candidate" in details
+    status = row["status"]
+    detail = f"{_STATUS[status]} · {_text(row['reason'])}"
+    if rejected:
+        rejection = f"Сдача отклонена · {_text(details['invalid_candidate'])}"
+        detail = f"{detail} · {rejection}" if status == "blocked" else rejection
+    elif grade and not details.get("build_failures"):
+        failures = [name for name, passed in grade["cases"].items() if not passed]
+        if failures:
+            detail += " · " + ", ".join(map(_text, failures))
+    if packages := details.get("failed_packages"):
         detail += " · ошибка пакета " + ", ".join(map(_text, packages))
-    if grade and (lost := grade["details"].get("lost_tests")):
+    if lost := details.get("lost_tests"):
         detail += " · изменены или удалены файлы · " + ", ".join(map(_text, lost))
-    elif grade and not grade["own"]:
+    elif grade and not grade["own"] and not rejected:
         detail += " · собственные тесты упали"
     return detail
 
@@ -204,13 +212,17 @@ def _details(output, tasks, chains, profiles):
         for arm, chain in chains[task["id"]].items():
             for row in chain:
                 grade, design = row.get("grade"), row.get("design")
-                cases = grade["cases"] if grade else {}
+                details = grade["details"] if grade else {}
+                rejected = "invalid_candidate" in details
+                cases = grade["cases"] if grade and not rejected else {}
                 external = f"{sum(cases.values())}/{len(cases)}" if cases else "—"
-                if grade and grade["details"].get("build_failures"):
+                if details.get("build_failures"):
                     external = "Ошибка сборки"
                 own = ("Да" if grade["own"] else "Ошибка") if grade else "—"
-                if grade and grade["details"].get("lost_tests"):
-                    own = "Пройдены (без зачёта)" if grade["details"].get("own_tests_passed") else "Не зачтены"
+                if rejected:
+                    own = "Не зачтены"
+                elif details.get("lost_tests"):
+                    own = "Пройдены (без зачёта)" if details.get("own_tests_passed") else "Не зачтены"
                 score = design["score"] if design else "—"
                 status = _STATUS[row["status"]] if row["status"] in ("passed", "pending") else _failure(row)
                 links = _links(output, row.get("artifacts", {})) or "—"
